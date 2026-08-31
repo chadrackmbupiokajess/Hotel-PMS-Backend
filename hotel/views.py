@@ -22,16 +22,25 @@ from .models import (
     Establishment,
     FolioCharge,
     Guest,
+    GroupBooking,
     HousekeepingLog,
     HousekeepingChecklist,
     KeyCard,
     MaintenanceTicket,
     ManagerApproval,
     Notification,
+    PosCashSession,
     PosOrder,
     PosOrderItem,
+    PosTable,
     PurchaseOrder,
+    PurchaseOrderLine,
+    PurchaseRequest,
+    ReceptionCashStation,
+    ReceptionHandover,
     Reservation,
+    ReservationDocument,
+    ReservationOccupant,
     Room,
     RoomAssignment,
     RoomCategory,
@@ -39,6 +48,8 @@ from .models import (
     StockMovement,
     StockProduct,
     Supplier,
+    WaitingListEntry,
+    GuestMessage,
 )
 
 
@@ -124,7 +135,7 @@ def _reservation_rate(reservation):
 
 def _room_has_overlap(room, arrival, departure, exclude_id=None):
     reservations = room.reservations.exclude(
-        status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.CANCELED]
+        status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED]
     )
     if exclude_id:
         reservations = reservations.exclude(id=exclude_id)
@@ -143,14 +154,17 @@ def _folio_summary(reservation):
     nights = _reservation_nights(reservation)
     accommodation = (_reservation_rate(reservation) * nights) - reservation.discount
     charges = reservation.folio_charges.exclude(service=FolioCharge.Service.PAYMENT)
+    charges = charges.exclude(service=FolioCharge.Service.REFUND)
     payments = reservation.folio_charges.filter(service=FolioCharge.Service.PAYMENT)
+    refunds = reservation.folio_charges.filter(service=FolioCharge.Service.REFUND)
     service_total = sum((charge.amount for charge in charges), Decimal('0'))
     payment_total = sum((payment.amount for payment in payments), Decimal('0'))
+    refund_total = sum((refund.amount for refund in refunds), Decimal('0'))
     subtotal = accommodation + service_total
     tax_amount = subtotal * Decimal(str(reservation.establishment.tax_rate)) / Decimal('100')
     gross_total = subtotal + tax_amount
     deposit = _money(reservation.deposit)
-    paid_total = deposit + payment_total
+    paid_total = deposit + payment_total - refund_total
     return {
         'nights': nights,
         'accommodation_total': float(accommodation),
@@ -158,6 +172,7 @@ def _folio_summary(reservation):
         'tax_amount': float(tax_amount.quantize(Decimal('0.01'))),
         'deposit': float(deposit),
         'payment_total': float(payment_total),
+        'refund_total': float(refund_total),
         'gross_total': float(gross_total),
         'balance': float(gross_total - paid_total),
     }
@@ -172,6 +187,7 @@ def _reservation_payload(reservation):
             'name': reservation.guest.full_name,
             'phone': reservation.guest.phone,
             'email': reservation.guest.email,
+            'company': reservation.guest.company,
         },
         'room': {
             'id': reservation.room.id,
@@ -190,6 +206,12 @@ def _reservation_payload(reservation):
         'source_label': reservation.get_source_display(),
         'status': reservation.status,
         'status_label': reservation.get_status_display(),
+        'actual_departure_date': reservation.actual_departure_date.isoformat() if reservation.actual_departure_date else None,
+        'no_show_at': reservation.no_show_at.isoformat() if reservation.no_show_at else None,
+        'group_booking': {
+            'id': reservation.group_booking_id,
+            'name': reservation.group_booking.group_name,
+        } if reservation.group_booking else None,
         'folio': _folio_summary(reservation),
         'charges': [
             {
@@ -201,6 +223,45 @@ def _reservation_payload(reservation):
                 'currency': charge.currency,
             }
             for charge in reservation.folio_charges.all()
+        ],
+        'documents': [
+            {
+                'id': document.id,
+                'document_type': document.document_type,
+                'file_name': document.file_name,
+                'storage_reference': document.storage_reference,
+                'notes': document.notes,
+                'uploaded_by': document.uploaded_by.get_full_name() or document.uploaded_by.username if document.uploaded_by else '',
+                'created_at': document.created_at.isoformat(),
+            }
+            for document in reservation.documents.all()
+        ],
+        'occupants': [
+            {
+                'id': occupant.id,
+                'full_name': occupant.full_name,
+                'relationship': occupant.relationship,
+                'phone': occupant.phone,
+                'id_reference': occupant.id_reference,
+                'is_primary': occupant.is_primary,
+                'created_at': occupant.created_at.isoformat(),
+            }
+            for occupant in reservation.occupants.all()
+        ],
+        'messages': [
+            {
+                'id': message.id,
+                'message_type': message.message_type,
+                'message_type_label': message.get_message_type_display(),
+                'channel': message.channel,
+                'recipient': message.recipient,
+                'subject': message.subject,
+                'body': message.body,
+                'status': message.status,
+                'status_label': message.get_status_display(),
+                'sent_at': message.sent_at.isoformat(),
+            }
+            for message in reservation.guest_messages.all()
         ],
         'cards': [
             {
@@ -218,6 +279,51 @@ def _reservation_payload(reservation):
     }
 
 
+def _waiting_list_payload(entry):
+    return {
+        'id': entry.id,
+        'guest_name': entry.guest_name,
+        'guest_phone': entry.guest_phone,
+        'guest_email': entry.guest_email,
+        'company': entry.company,
+        'room_category': entry.room_category,
+        'arrival_date': entry.arrival_date.isoformat(),
+        'departure_date': entry.departure_date.isoformat(),
+        'rooms_count': entry.rooms_count,
+        'notes': entry.notes,
+        'status': entry.status,
+        'status_label': entry.get_status_display(),
+        'created_at': entry.created_at.isoformat(),
+        'updated_at': entry.updated_at.isoformat(),
+    }
+
+
+def _handover_payload(handover):
+    return {
+        'id': handover.id,
+        'shift_label': handover.shift_label,
+        'notes': handover.notes,
+        'open_alerts': handover.open_alerts,
+        'created_by': handover.created_by.get_full_name() or handover.created_by.email if handover.created_by else '',
+        'created_at': handover.created_at.isoformat(),
+    }
+
+
+def _cash_station_payload(station):
+    return {
+        'id': station.id,
+        'name': station.name,
+        'opening_float': float(station.opening_float),
+        'currency': station.currency,
+        'status': station.status,
+        'status_label': station.get_status_display(),
+        'opened_by': station.opened_by.get_full_name() or station.opened_by.email if station.opened_by else '',
+        'opened_at': station.opened_at.isoformat(),
+        'closed_by': station.closed_by.get_full_name() or station.closed_by.email if station.closed_by else '',
+        'closed_at': station.closed_at.isoformat() if station.closed_at else None,
+    }
+
+
 def _stock_product_payload(product):
     return {
         'id': product.id,
@@ -230,6 +336,9 @@ def _stock_product_payload(product):
         'unit_cost': float(product.unit_cost),
         'currency': product.currency,
         'is_critical': product.quantity <= product.min_threshold,
+        'is_available': product.is_available,
+        'variants': product.variants,
+        'supplements': product.supplements,
     }
 
 
@@ -408,6 +517,38 @@ def _purchase_order_payload(order):
         'created_by': order.created_by.get_full_name() or order.created_by.email if order.created_by else '',
         'created_at': order.created_at.isoformat(),
         'received_at': order.received_at.isoformat() if order.received_at else None,
+        'lines': [
+            {
+                'id': line.id,
+                'product_id': line.product_id,
+                'product_name': line.product.name,
+                'unit': line.product.unit,
+                'ordered_quantity': float(line.ordered_quantity),
+                'received_quantity': float(line.received_quantity),
+                'unit_cost': float(line.unit_cost),
+            }
+            for line in order.lines.select_related('product').all()
+        ],
+    }
+
+
+def _purchase_request_payload(request_item):
+    return {
+        'id': request_item.id,
+        'service': request_item.service,
+        'service_label': request_item.get_service_display(),
+        'item_name': request_item.item_name,
+        'quantity': float(request_item.quantity),
+        'estimated_amount': float(request_item.estimated_amount),
+        'currency': request_item.currency,
+        'reason': request_item.reason,
+        'status': request_item.status,
+        'status_label': request_item.get_status_display(),
+        'requested_by': request_item.requested_by.get_full_name() or request_item.requested_by.email if request_item.requested_by else '',
+        'reviewed_by': request_item.reviewed_by.get_full_name() or request_item.reviewed_by.email if request_item.reviewed_by else '',
+        'reviewed_note': request_item.reviewed_note,
+        'requested_at': request_item.requested_at.isoformat(),
+        'reviewed_at': request_item.reviewed_at.isoformat() if request_item.reviewed_at else None,
     }
 
 
@@ -452,7 +593,27 @@ def _pos_order_item_payload(item):
         'service_label': item.get_service_display(),
         'quantity': float(item.quantity),
         'unit_price': float(item.unit_price),
+        'preparation_note': item.preparation_note,
+        'options': item.options,
+        'supplement_amount': float(item.supplement_amount),
         'line_total': float(item.line_total),
+    }
+
+
+def _pos_table_payload(table):
+    return {
+        'id': table.id,
+        'name': table.name,
+        'area': table.area,
+        'seats': table.seats,
+        'status': table.status,
+        'status_label': table.get_status_display(),
+        'position_x': table.position_x,
+        'position_y': table.position_y,
+        'assigned_server': {
+            'id': table.assigned_server_id,
+            'name': table.assigned_server.user.get_full_name() or table.assigned_server.user.email,
+        } if table.assigned_server else None,
     }
 
 
@@ -468,6 +629,22 @@ def _pos_order_payload(order):
         'payment_method_label': order.get_payment_method_display(),
         'status': order.status,
         'status_label': order.get_status_display(),
+        'table': {
+            'id': order.table_id,
+            'name': order.table.name,
+            'area': order.table.area,
+        } if order.table else None,
+        'assigned_server': {
+            'id': order.assigned_server_id,
+            'name': order.assigned_server.user.get_full_name() or order.assigned_server.user.email,
+        } if order.assigned_server else None,
+        'split_payments': order.split_payments,
+        'discount_amount': float(order.discount_amount),
+        'tip_amount': float(order.tip_amount),
+        'refunded_amount': float(order.refunded_amount),
+        'duplicate_prints': order.duplicate_prints,
+        'kitchen_printed_at': order.kitchen_printed_at.isoformat() if order.kitchen_printed_at else None,
+        'manager_approval_id': order.manager_approval_id,
         'reservation_id': order.reservation_id,
         'room': {
             'id': order.room.id,
@@ -482,10 +659,58 @@ def _pos_order_payload(order):
     }
 
 
+def _pos_cash_session_payload(session):
+    return {
+        'id': session.id,
+        'service': session.service,
+        'service_label': session.get_service_display(),
+        'station_name': session.station_name,
+        'server': {
+            'id': session.server_id,
+            'name': session.server.user.get_full_name() or session.server.user.email,
+        } if session.server else None,
+        'opening_float': float(session.opening_float),
+        'closing_amount': float(session.closing_amount),
+        'currency': session.currency,
+        'status': session.status,
+        'status_label': session.get_status_display(),
+        'opened_by': session.opened_by.get_full_name() or session.opened_by.email if session.opened_by else '',
+        'opened_at': session.opened_at.isoformat(),
+        'closed_by': session.closed_by.get_full_name() or session.closed_by.email if session.closed_by else '',
+        'closed_at': session.closed_at.isoformat() if session.closed_at else None,
+    }
+
+
 def _pos_order_number(establishment):
     prefix = timezone.localdate().strftime('POS-%Y%m%d')
     count = establishment.pos_orders.filter(order_number__startswith=prefix).count() + 1
     return f'{prefix}-{count:04d}'
+
+
+def _pos_consumption_report(establishment):
+    rows = []
+    items = PosOrderItem.objects.filter(order__establishment=establishment).exclude(order__status__in=[PosOrder.Status.VOID, PosOrder.Status.REFUNDED]).select_related('product', 'order')
+    grouped = {}
+    for item in items:
+        key = item.product_id or item.product_name
+        current = grouped.setdefault(key, {
+            'product_id': item.product_id,
+            'product_name': item.product_name,
+            'service': item.service,
+            'quantity': Decimal('0'),
+            'revenue': Decimal('0'),
+        })
+        current['quantity'] += item.quantity
+        current['revenue'] += item.line_total
+    for row in grouped.values():
+        rows.append({
+            'product_id': row['product_id'],
+            'product_name': row['product_name'],
+            'service': row['service'],
+            'quantity': float(row['quantity']),
+            'revenue': float(row['revenue']),
+        })
+    return sorted(rows, key=lambda row: row['revenue'], reverse=True)
 
 
 def _purchase_order_number(establishment):
@@ -525,14 +750,18 @@ def _cash_summary(establishment):
     folio_payments = _money(
         establishment.reservations.filter(folio_charges__service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('folio_charges__amount'))['total']
     )
+    folio_refunds = _money(
+        establishment.reservations.filter(folio_charges__service=FolioCharge.Service.REFUND).aggregate(total=Sum('folio_charges__amount'))['total']
+    )
     pos_paid_total = sum(pos_by_method.values(), Decimal('0'))
-    theoretical_total = pos_paid_total + deposits + folio_payments
+    theoretical_total = pos_paid_total + deposits + folio_payments - folio_refunds
     return {
         'pos_by_method': {method: float(amount) for method, amount in pos_by_method.items()},
         'pos_paid_total': float(pos_paid_total),
         'room_charge_total': float(room_charge_total),
         'deposits': float(deposits),
         'folio_payments': float(folio_payments),
+        'folio_refunds': float(folio_refunds),
         'theoretical_total': float(theoretical_total),
     }
 
@@ -573,7 +802,7 @@ def _management_summary(establishment):
         },
         'reservations': {
             'total': reservations.count(),
-            'active': reservations.exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.CANCELED]).count(),
+            'active': reservations.exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED]).count(),
             'checked_in': reservations.filter(status=Reservation.ReservationStatus.CHECKED_IN).count(),
             'checked_out': reservations.filter(status=Reservation.ReservationStatus.CHECKED_OUT).count(),
             'canceled': reservations.filter(status=Reservation.ReservationStatus.CANCELED).count(),
@@ -1085,6 +1314,7 @@ def reservation_collection(request):
     guest_name = (data.get('guest_name') or '').strip()
     guest_phone = (data.get('guest_phone') or '').strip()
     guest_email = (data.get('guest_email') or '').strip().lower()
+    guest_company = (data.get('guest_company') or data.get('company') or '').strip()
     room_id = data.get('room_id')
     arrival_date = data.get('arrival_date')
     departure_date = data.get('departure_date')
@@ -1132,6 +1362,7 @@ def reservation_collection(request):
         full_name=guest_name,
         phone=guest_phone,
         email=guest_email,
+        company=guest_company,
     )
     reservation = Reservation.objects.create(
         establishment=current_staff.establishment,
@@ -1149,6 +1380,148 @@ def reservation_collection(request):
     )
 
     return JsonResponse({'reservation': _reservation_payload(reservation)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def group_reservation_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+
+    data = _payload(request)
+    establishment = current_staff.establishment
+    group_name = (data.get('group_name') or '').strip()
+    contact_name = (data.get('contact_name') or '').strip()
+    contact_phone = (data.get('contact_phone') or '').strip()
+    contact_email = (data.get('contact_email') or '').strip().lower()
+    arrival_date = data.get('arrival_date')
+    departure_date = data.get('departure_date')
+    room_ids = data.get('room_ids') or []
+    source = data.get('source') or Reservation.ReservationSource.PHONE
+    if not group_name or not contact_name or not room_ids:
+        return JsonResponse({'error': 'Nom du groupe, contact et chambres sont obligatoires.'}, status=400)
+    if source not in Reservation.ReservationSource.values:
+        return JsonResponse({'error': 'Source de reservation invalide.'}, status=400)
+    try:
+        arrival = date.fromisoformat(arrival_date)
+        departure = date.fromisoformat(departure_date)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Dates de sejour invalides.'}, status=400)
+    if departure <= arrival:
+        return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+    try:
+        room_ids = [int(room_id) for room_id in room_ids]
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Chambres invalides.'}, status=400)
+    if len(room_ids) != len(set(room_ids)):
+        return JsonResponse({'error': 'Une chambre ne peut apparaitre qu une fois.'}, status=400)
+
+    with transaction.atomic():
+        rooms = list(establishment.rooms.select_for_update().select_related('category').filter(id__in=room_ids))
+        if len(rooms) != len(room_ids):
+            return JsonResponse({'error': 'Une ou plusieurs chambres n appartiennent pas a cet hotel.'}, status=400)
+        unavailable = [room.number for room in rooms if room.status not in {Room.RoomStatus.AVAILABLE, Room.RoomStatus.CLEANING}]
+        conflicts = [room.number for room in rooms if _room_has_overlap(room, arrival, departure)]
+        if unavailable or conflicts:
+            details = ', '.join(unavailable + conflicts)
+            return JsonResponse({'error': f'Chambres indisponibles ou deja reservees: {details}.'}, status=409)
+        group = GroupBooking.objects.create(
+            establishment=establishment,
+            group_name=group_name,
+            contact_name=contact_name,
+            contact_phone=contact_phone,
+            contact_email=contact_email,
+            created_by=request.user,
+        )
+        reservations = []
+        for room in rooms:
+            guest = Guest.objects.create(establishment=establishment, full_name=contact_name, phone=contact_phone, email=contact_email)
+            reservations.append(Reservation.objects.create(
+                establishment=establishment,
+                guest=guest,
+                room=room,
+                arrival_date=arrival,
+                departure_date=departure,
+                nightly_rate=room.category.nightly_rate,
+                currency=room.category.currency,
+                source=source,
+                status=Reservation.ReservationStatus.CONFIRMED,
+                group_booking=group,
+            ))
+    _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'GroupBooking', f'Dossier groupe cree: {group.group_name}', group.id, request=request)
+    _notify(establishment, 'Dossier groupe cree', f'{group.group_name} - {len(reservations)} chambre(s)', Notification.NotificationType.RESERVATION, Notification.Priority.NORMAL)
+    return JsonResponse({'group_booking': {'id': group.id, 'name': group.group_name, 'reservation_ids': [reservation.id for reservation in reservations]}}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
+def waiting_list_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        entries = establishment.waiting_list_entries.all()
+        return JsonResponse({'waiting_list': [_waiting_list_payload(entry) for entry in entries]})
+
+    data = _payload(request)
+    if request.method == 'PATCH':
+        try:
+            entry = establishment.waiting_list_entries.get(id=data.get('id'))
+        except (WaitingListEntry.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Entree de liste d attente introuvable.'}, status=404)
+        status = data.get('status')
+        if status not in WaitingListEntry.Status.values:
+            return JsonResponse({'error': 'Statut de liste d attente invalide.'}, status=400)
+        entry.status = status
+        if data.get('notes') is not None:
+            entry.notes = (data.get('notes') or '').strip()
+        entry.save(update_fields=['status', 'notes', 'updated_at'])
+        _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'WaitingListEntry', f'Liste attente: {entry.guest_name} - {entry.get_status_display()}', entry.id, request=request)
+        return JsonResponse({'waiting_list_entry': _waiting_list_payload(entry)})
+
+    guest_name = (data.get('guest_name') or '').strip()
+    guest_phone = (data.get('guest_phone') or '').strip()
+    guest_email = (data.get('guest_email') or '').strip().lower()
+    company = (data.get('company') or '').strip()
+    room_category = (data.get('room_category') or '').strip()
+    rooms_count = data.get('rooms_count') or 1
+    notes = (data.get('notes') or '').strip()
+    try:
+        arrival = date.fromisoformat(data.get('arrival_date'))
+        departure = date.fromisoformat(data.get('departure_date'))
+        rooms_count = int(rooms_count)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Dates ou nombre de chambres invalides.'}, status=400)
+    if not guest_name:
+        return JsonResponse({'error': 'Le nom du client est obligatoire.'}, status=400)
+    if departure <= arrival:
+        return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+    if rooms_count < 1:
+        return JsonResponse({'error': 'Le nombre de chambres doit etre positif.'}, status=400)
+
+    entry = WaitingListEntry.objects.create(
+        establishment=establishment,
+        guest_name=guest_name,
+        guest_phone=guest_phone,
+        guest_email=guest_email,
+        company=company,
+        room_category=room_category,
+        arrival_date=arrival,
+        departure_date=departure,
+        rooms_count=rooms_count,
+        notes=notes,
+        created_by=request.user,
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'WaitingListEntry', f'Ajout liste attente: {entry.guest_name}', entry.id, request=request)
+    _notify(establishment, 'Liste d attente', f'{entry.guest_name} - {entry.rooms_count} chambre(s)', Notification.NotificationType.RESERVATION, Notification.Priority.NORMAL)
+    return JsonResponse({'waiting_list_entry': _waiting_list_payload(entry)}, status=201)
 
 
 @csrf_exempt
@@ -1178,6 +1551,7 @@ def reservation_detail(request, reservation_id):
     guest_name = (data.get('guest_name') or reservation.guest.full_name).strip()
     guest_phone = (data.get('guest_phone') if data.get('guest_phone') is not None else reservation.guest.phone).strip()
     guest_email = (data.get('guest_email') if data.get('guest_email') is not None else reservation.guest.email).strip().lower()
+    guest_company = (data.get('guest_company') if data.get('guest_company') is not None else data.get('company') if data.get('company') is not None else reservation.guest.company).strip()
     arrival_date = data.get('arrival_date') or reservation.arrival_date.isoformat()
     departure_date = data.get('departure_date') or reservation.departure_date.isoformat()
     room_id = data.get('room_id') or reservation.room.id
@@ -1215,7 +1589,8 @@ def reservation_detail(request, reservation_id):
     reservation.guest.full_name = guest_name
     reservation.guest.phone = guest_phone
     reservation.guest.email = guest_email
-    reservation.guest.save(update_fields=['full_name', 'phone', 'email'])
+    reservation.guest.company = guest_company
+    reservation.guest.save(update_fields=['full_name', 'phone', 'email', 'company'])
     reservation.arrival_date = arrival
     reservation.departure_date = departure
     reservation.room = room
@@ -1248,7 +1623,8 @@ def reservation_status(request, reservation_id):
         id=reservation_id,
         establishment=current_staff.establishment,
     )
-    action = (_payload(request).get('action') or '').strip()
+    data = _payload(request)
+    action = (data.get('action') or '').strip()
 
     if action == 'confirm':
         if reservation.status != Reservation.ReservationStatus.PENDING:
@@ -1280,6 +1656,54 @@ def reservation_status(request, reservation_id):
         reservation.room.save(update_fields=['status', 'housekeeping_status'])
         reservation.save(update_fields=['status'])
         reservation.key_cards.filter(status=KeyCard.CardStatus.ACTIVE).update(status=KeyCard.CardStatus.DISABLED)
+        return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
+
+    if action == 'no_show':
+        if reservation.status not in {Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED}:
+            return JsonResponse({'error': 'Seules les reservations attendues peuvent etre marquees no-show.'}, status=409)
+        reservation.status = Reservation.ReservationStatus.NO_SHOW
+        reservation.no_show_at = timezone.now()
+        reservation.save(update_fields=['status', 'no_show_at'])
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.CANCEL, 'Reservation', f'No-show: {reservation.guest.full_name}', reservation.id, request=request)
+        return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
+
+    if action == 'extend':
+        if reservation.status not in {Reservation.ReservationStatus.CONFIRMED, Reservation.ReservationStatus.CHECKED_IN}:
+            return JsonResponse({'error': 'Cette reservation ne peut pas etre prolongee.'}, status=409)
+        try:
+            new_departure = date.fromisoformat(data.get('departure_date'))
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'Nouvelle date de depart invalide.'}, status=400)
+        if new_departure <= reservation.departure_date:
+            return JsonResponse({'error': 'La prolongation doit etre apres le depart actuel.'}, status=400)
+        if _room_has_overlap(reservation.room, reservation.arrival_date, new_departure, exclude_id=reservation.id):
+            return JsonResponse({'error': 'La chambre est deja reservee sur la periode de prolongation.'}, status=409)
+        reservation.departure_date = new_departure
+        reservation.actual_departure_date = None
+        reservation.save(update_fields=['departure_date', 'actual_departure_date'])
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.UPDATE, 'Reservation', f'Prolongation jusqu au {new_departure.isoformat()}: {reservation.guest.full_name}', reservation.id, request=request)
+        return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
+
+    if action == 'early_departure':
+        if reservation.status != Reservation.ReservationStatus.CHECKED_IN:
+            return JsonResponse({'error': 'Seul un sejour en check-in peut avoir un depart anticipe.'}, status=409)
+        try:
+            actual_departure = date.fromisoformat(data.get('actual_departure_date'))
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'Date de depart anticipe invalide.'}, status=400)
+        if actual_departure < reservation.arrival_date or actual_departure > reservation.departure_date:
+            return JsonResponse({'error': 'Le depart anticipe doit rester dans la periode du sejour.'}, status=400)
+        if _folio_summary(reservation)['balance'] > 0 and current_staff.role != StaffMember.Role.MANAGER:
+            return JsonResponse({'error': 'Le solde doit etre encaisse avant le depart anticipe.'}, status=409)
+        reservation.actual_departure_date = actual_departure
+        reservation.departure_date = actual_departure
+        reservation.status = Reservation.ReservationStatus.CHECKED_OUT
+        reservation.room.status = Room.RoomStatus.CLEANING
+        reservation.room.housekeeping_status = Room.HousekeepingStatus.DIRTY
+        reservation.room.save(update_fields=['status', 'housekeeping_status'])
+        reservation.save(update_fields=['actual_departure_date', 'departure_date', 'status'])
+        reservation.key_cards.filter(status=KeyCard.CardStatus.ACTIVE).update(status=KeyCard.CardStatus.DISABLED)
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.CHECK_OUT, 'Reservation', f'Depart anticipe le {actual_departure.isoformat()}: {reservation.guest.full_name}', reservation.id, request=request)
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
     return JsonResponse({'error': 'Action reservation invalide.'}, status=400)
@@ -1323,7 +1747,89 @@ def folio_charge_collection(request, reservation_id):
         currency=reservation.currency,
     )
     reservation.refresh_from_db()
+    _write_audit(current_staff.establishment, request.user, AuditLog.Action.PAYMENT if service in {FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND} else AuditLog.Action.UPDATE, 'FolioCharge', f'{description}: {amount} {reservation.currency}', reservation.id, request=request)
     return JsonResponse({'reservation': _reservation_payload(reservation)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def reservation_document_collection(request, reservation_id):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+    reservation = get_object_or_404(Reservation.objects.select_related('room', 'guest'), id=reservation_id, establishment=current_staff.establishment)
+    data = _payload(request)
+    document_type = (data.get('document_type') or '').strip()
+    file_name = (data.get('file_name') or '').strip()
+    storage_reference = (data.get('storage_reference') or '').strip()
+    notes = (data.get('notes') or '').strip()
+    if not document_type or not file_name:
+        return JsonResponse({'error': 'Type et nom du document obligatoires.'}, status=400)
+    document = ReservationDocument.objects.create(reservation=reservation, document_type=document_type, file_name=file_name, storage_reference=storage_reference, notes=notes, uploaded_by=request.user)
+    _write_audit(current_staff.establishment, request.user, AuditLog.Action.CREATE, 'ReservationDocument', f'Document ajoute: {document.file_name}', document.id, request=request)
+    reservation.refresh_from_db()
+    return JsonResponse({'document_id': document.id, 'reservation': _reservation_payload(reservation)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def reservation_occupant_collection(request, reservation_id):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+    reservation = get_object_or_404(Reservation.objects.select_related('room', 'guest'), id=reservation_id, establishment=current_staff.establishment)
+    data = _payload(request)
+    full_name = (data.get('full_name') or '').strip()
+    if not full_name:
+        return JsonResponse({'error': 'Nom de l occupant obligatoire.'}, status=400)
+    occupant = ReservationOccupant.objects.create(
+        reservation=reservation,
+        full_name=full_name,
+        relationship=(data.get('relationship') or '').strip(),
+        phone=(data.get('phone') or '').strip(),
+        id_reference=(data.get('id_reference') or '').strip(),
+        is_primary=bool(data.get('is_primary')),
+    )
+    _write_audit(current_staff.establishment, request.user, AuditLog.Action.CREATE, 'ReservationOccupant', f'Occupant ajoute: {occupant.full_name}', occupant.id, request=request)
+    reservation.refresh_from_db()
+    return JsonResponse({'occupant_id': occupant.id, 'reservation': _reservation_payload(reservation)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def reservation_message_collection(request, reservation_id):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+    reservation = get_object_or_404(Reservation.objects.select_related('room', 'guest'), id=reservation_id, establishment=current_staff.establishment)
+    data = _payload(request)
+    message_type = data.get('message_type') or GuestMessage.MessageType.CUSTOM
+    if message_type not in GuestMessage.MessageType.values:
+        return JsonResponse({'error': 'Type de message invalide.'}, status=400)
+    subject = (data.get('subject') or '').strip()
+    body = (data.get('body') or '').strip()
+    if not subject:
+        subject = 'Confirmation de reservation' if message_type == GuestMessage.MessageType.CONFIRMATION else 'Rappel de sejour'
+    if not body:
+        body = f'Bonjour {reservation.guest.full_name}, votre sejour en chambre {reservation.room.number} est prevu du {reservation.arrival_date.isoformat()} au {reservation.departure_date.isoformat()}.'
+    message = GuestMessage.objects.create(
+        reservation=reservation,
+        message_type=message_type,
+        channel=data.get('channel') or 'internal',
+        recipient=(data.get('recipient') or reservation.guest.email or reservation.guest.phone or '').strip(),
+        subject=subject,
+        body=body,
+        sent_by=request.user,
+    )
+    _write_audit(current_staff.establishment, request.user, AuditLog.Action.CREATE, 'GuestMessage', f'Message client: {message.get_message_type_display()}', message.id, request=request)
+    reservation.refresh_from_db()
+    return JsonResponse({'message_id': message.id, 'reservation': _reservation_payload(reservation)}, status=201)
 
 
 @csrf_exempt
@@ -1381,6 +1887,91 @@ def key_card_disable(request, card_id):
     card.save(update_fields=['status'])
     reservation = Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related('folio_charges', 'key_cards').get(id=card.reservation_id)
     return JsonResponse({'reservation': _reservation_payload(reservation)})
+
+
+@csrf_exempt
+@require_http_methods(['GET'])
+def reception_today(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+    today = timezone.localdate()
+    reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related('folio_charges', 'key_cards', 'documents', 'occupants', 'guest_messages')
+    arrivals = reservations.filter(arrival_date=today).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED])
+    departures = reservations.filter(departure_date=today).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED])
+    alerts = []
+    for reservation in arrivals:
+        if reservation.folio_charges.count() == 0 and reservation.deposit == 0:
+            alerts.append({'reservation_id': reservation.id, 'level': 'normal', 'message': f'Arrivee sans acompte: {reservation.guest.full_name}'})
+    for reservation in departures:
+        balance = _folio_summary(reservation)['balance']
+        if balance > 0:
+            alerts.append({'reservation_id': reservation.id, 'level': 'high', 'message': f'Solde ouvert avant depart: {reservation.guest.full_name} ({balance} {reservation.currency})'})
+    return JsonResponse({
+        'date': today.isoformat(),
+        'arrivals': [_reservation_payload(reservation) for reservation in arrivals],
+        'departures': [_reservation_payload(reservation) for reservation in departures],
+        'alerts': alerts,
+    })
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def reception_handover_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        return JsonResponse({'handovers': [_handover_payload(handover) for handover in establishment.reception_handovers.select_related('created_by')[:20]]})
+    data = _payload(request)
+    shift_label = (data.get('shift_label') or '').strip()
+    notes = (data.get('notes') or '').strip()
+    if not shift_label or not notes:
+        return JsonResponse({'error': 'Shift et consignes obligatoires.'}, status=400)
+    handover = ReceptionHandover.objects.create(establishment=establishment, shift_label=shift_label, notes=notes, open_alerts=(data.get('open_alerts') or '').strip(), created_by=request.user)
+    _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'ReceptionHandover', f'Passation reception: {handover.shift_label}', handover.id, request=request)
+    return JsonResponse({'handover': _handover_payload(handover)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
+def reception_cash_station_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        return JsonResponse({'cash_stations': [_cash_station_payload(station) for station in establishment.reception_cash_stations.select_related('opened_by', 'closed_by')[:30]]})
+    data = _payload(request)
+    if request.method == 'PATCH':
+        try:
+            station = establishment.reception_cash_stations.get(id=data.get('id'))
+        except (ReceptionCashStation.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Poste de caisse introuvable.'}, status=404)
+        if data.get('status') == ReceptionCashStation.Status.CLOSED:
+            station.status = ReceptionCashStation.Status.CLOSED
+            station.closed_by = request.user
+            station.closed_at = timezone.now()
+            station.save(update_fields=['status', 'closed_by', 'closed_at'])
+            _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'ReceptionCashStation', f'Caisse fermee: {station.name}', station.id, request=request)
+        return JsonResponse({'cash_station': _cash_station_payload(station)})
+    name = (data.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'error': 'Nom du poste obligatoire.'}, status=400)
+    try:
+        opening_float = _money(data.get('opening_float') or 0)
+    except (InvalidOperation, ValueError):
+        return JsonResponse({'error': 'Fond initial invalide.'}, status=400)
+    station = ReceptionCashStation.objects.create(establishment=establishment, name=name, opening_float=opening_float, currency=(data.get('currency') or establishment.default_currency).upper()[:3], opened_by=request.user)
+    _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'ReceptionCashStation', f'Caisse ouverte: {station.name}', station.id, request=request)
+    return JsonResponse({'cash_station': _cash_station_payload(station)}, status=201)
 
 
 @csrf_exempt
@@ -1495,7 +2086,8 @@ def management_dashboard(request):
     notifications = establishment.notifications.filter(Q(recipient=request.user) | Q(recipient__isnull=True))[:20]
     approvals = establishment.manager_approvals.select_related('reservation', 'reservation__guest', 'reservation__room', 'requested_by', 'reviewed_by')[:30]
     suppliers = establishment.suppliers.all()
-    purchase_orders = establishment.purchase_orders.select_related('supplier', 'created_by')[:30]
+    purchase_orders = establishment.purchase_orders.select_related('supplier', 'created_by').prefetch_related('lines__product')[:30]
+    purchase_requests = establishment.purchase_requests.select_related('requested_by', 'reviewed_by')[:30]
     pos_orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by').prefetch_related('items', 'items__product')[:20]
     cash_closures = establishment.cash_closures.select_related('validated_by')[:12]
     return JsonResponse(
@@ -1514,6 +2106,7 @@ def management_dashboard(request):
             'manager_approvals': [_approval_payload(approval) for approval in approvals],
             'suppliers': [_supplier_payload(supplier) for supplier in suppliers],
             'purchase_orders': [_purchase_order_payload(order) for order in purchase_orders],
+            'purchase_requests': [_purchase_request_payload(item) for item in purchase_requests],
             'pos_orders': [_pos_order_payload(order) for order in pos_orders],
             'cash_closures': [_cash_closure_payload(closure) for closure in cash_closures],
             'settings': {
@@ -1647,17 +2240,24 @@ def pos_order_collection(request):
     products = establishment.stock_products.filter(zone__in=pos_zones)
 
     if request.method == 'GET':
-        orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by').prefetch_related('items', 'items__product')[:30]
+        orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product')[:40]
         return JsonResponse({
             'products': [_stock_product_payload(product) for product in products],
             'orders': [_pos_order_payload(order) for order in orders],
+            'tables': [_pos_table_payload(table) for table in establishment.pos_tables.select_related('assigned_server', 'assigned_server__user')],
+            'cash_sessions': [_pos_cash_session_payload(session) for session in establishment.pos_cash_sessions.select_related('server', 'server__user', 'opened_by', 'closed_by')[:20]],
+            'consumption_report': _pos_consumption_report(establishment),
         })
 
     data = _payload(request)
     service = data.get('service') or PosOrder.Service.RESTAURANT
     customer_type = data.get('customer_type') or PosOrder.CustomerType.EXTERNAL
     payment_method = data.get('payment_method') or PosOrder.PaymentMethod.CASH
+    requested_status = data.get('status') or ''
     note = (data.get('note') or '').strip()
+    split_payments = data.get('split_payments') or []
+    discount_amount = _money(data.get('discount_amount') or 0)
+    tip_amount = _money(data.get('tip_amount') or 0)
     items_data = data.get('items') or []
 
     if service not in PosOrder.Service.values:
@@ -1666,8 +2266,28 @@ def pos_order_collection(request):
         return JsonResponse({'error': 'Type client invalide.'}, status=400)
     if payment_method not in PosOrder.PaymentMethod.values:
         return JsonResponse({'error': 'Mode de paiement invalide.'}, status=400)
+    if requested_status and requested_status not in PosOrder.Status.values:
+        return JsonResponse({'error': 'Statut POS invalide.'}, status=400)
+    if discount_amount < 0 or tip_amount < 0:
+        return JsonResponse({'error': 'Remise ou pourboire invalide.'}, status=400)
     if not isinstance(items_data, list) or not items_data:
         return JsonResponse({'error': 'Le ticket doit contenir au moins un produit.'}, status=400)
+
+    table = None
+    if data.get('table_id'):
+        try:
+            table = establishment.pos_tables.get(id=data.get('table_id'))
+        except (PosTable.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Table invalide pour cet hotel.'}, status=400)
+
+    assigned_server = None
+    if data.get('assigned_server_id'):
+        try:
+            assigned_server = establishment.staff_members.select_related('user').get(id=data.get('assigned_server_id'), role=StaffMember.Role.SERVER)
+        except (StaffMember.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Serveur invalide pour cet hotel.'}, status=400)
+    elif current_staff.role == StaffMember.Role.SERVER:
+        assigned_server = current_staff
 
     reservation = None
     room = None
@@ -1708,23 +2328,48 @@ def pos_order_collection(request):
             return JsonResponse({'error': 'Quantite produit obligatoire.'}, status=400)
         if unit_price < 0:
             return JsonResponse({'error': 'Prix produit invalide.'}, status=400)
+        if product and not product.is_available:
+            return JsonResponse({'error': f'{product.name} est en rupture.'}, status=409)
         if product and product.quantity < quantity:
             return JsonResponse({'error': f'Stock insuffisant pour {product.name}.'}, status=409)
 
-        line_total = _money(quantity * unit_price)
+        supplement_amount = _money(item_data.get('supplement_amount') or 0)
+        if supplement_amount < 0:
+            return JsonResponse({'error': 'Supplement invalide.'}, status=400)
+        line_total = _money((quantity * unit_price) + supplement_amount)
         total += line_total
         parsed_items.append({
             'product': product,
             'product_name': product_name,
             'quantity': quantity,
             'unit_price': unit_price,
+            'preparation_note': (item_data.get('preparation_note') or '').strip(),
+            'options': (item_data.get('options') or '').strip(),
+            'supplement_amount': supplement_amount,
             'line_total': line_total,
         })
 
+    total = max(total - discount_amount + tip_amount, Decimal('0'))
     if total <= 0:
         return JsonResponse({'error': 'Total ticket invalide.'}, status=400)
 
-    status = PosOrder.Status.ROOM_CHARGED if payment_method == PosOrder.PaymentMethod.ROOM_CHARGE else PosOrder.Status.PAID
+    if split_payments and not isinstance(split_payments, list):
+        return JsonResponse({'error': 'Paiements partages invalides.'}, status=400)
+    if split_payments:
+        split_total = Decimal('0')
+        for payment in split_payments:
+            method = payment.get('method')
+            if method not in PosOrder.PaymentMethod.values or method == PosOrder.PaymentMethod.ROOM_CHARGE:
+                return JsonResponse({'error': 'Mode de paiement partage invalide.'}, status=400)
+            try:
+                split_total += _money(payment.get('amount'))
+            except (InvalidOperation, ValueError):
+                return JsonResponse({'error': 'Montant de paiement partage invalide.'}, status=400)
+        if split_total != _money(total):
+            return JsonResponse({'error': 'Le total des paiements partages doit egaler le total du ticket.'}, status=400)
+
+    open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
+    status = requested_status if requested_status in open_statuses else PosOrder.Status.ROOM_CHARGED if payment_method == PosOrder.PaymentMethod.ROOM_CHARGE else PosOrder.Status.PAID
     with transaction.atomic():
         order = PosOrder.objects.create(
             establishment=establishment,
@@ -1733,6 +2378,11 @@ def pos_order_collection(request):
             customer_type=customer_type,
             payment_method=payment_method,
             status=status,
+            table=table,
+            assigned_server=assigned_server,
+            split_payments=split_payments,
+            discount_amount=discount_amount,
+            tip_amount=tip_amount,
             reservation=reservation,
             room=room,
             total_amount=_money(total),
@@ -1743,9 +2393,13 @@ def pos_order_collection(request):
         for parsed_item in parsed_items:
             PosOrderItem.objects.create(order=order, service=service, **parsed_item)
             product = parsed_item['product']
-            if product:
+            if product and status not in open_statuses:
                 product.quantity -= parsed_item['quantity']
-                product.save(update_fields=['quantity'])
+                if product.quantity <= 0:
+                    product.is_available = False
+                    product.save(update_fields=['quantity', 'is_available'])
+                else:
+                    product.save(update_fields=['quantity'])
                 StockMovement.objects.create(
                     product=product,
                     movement_type=StockMovement.MovementType.OUT,
@@ -1754,7 +2408,11 @@ def pos_order_collection(request):
                     created_by=request.user,
                 )
 
-        if reservation:
+        if table:
+            table.status = PosTable.Status.OCCUPIED if status in open_statuses else PosTable.Status.FREE
+            table.save(update_fields=['status'])
+
+        if reservation and status not in open_statuses:
             description = ', '.join(f"{item['product_name']} x{item['quantity']}" for item in parsed_items)
             FolioCharge.objects.create(
                 reservation=reservation,
@@ -1764,11 +2422,198 @@ def pos_order_collection(request):
                 currency=order.currency,
             )
 
-    order = PosOrder.objects.select_related('room', 'reservation', 'created_by').prefetch_related('items', 'items__product').get(id=order.id)
+    if service in {PosOrder.Service.RESTAURANT, PosOrder.Service.BAR} and status in {PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING}:
+        order.kitchen_printed_at = timezone.now()
+        order.save(update_fields=['kitchen_printed_at'])
+
+    order = PosOrder.objects.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product').get(id=order.id)
     return JsonResponse({
         'order': _pos_order_payload(order),
         'products': [_stock_product_payload(product) for product in products],
     }, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['PATCH'])
+def pos_order_detail(request, order_id):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    order = get_object_or_404(
+        PosOrder.objects.select_related('table', 'reservation', 'room', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product'),
+        id=order_id,
+        establishment=establishment,
+    )
+    data = _payload(request)
+    action = (data.get('action') or '').strip()
+    open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
+
+    if action == 'status':
+        status = data.get('status')
+        if status not in PosOrder.Status.values:
+            return JsonResponse({'error': 'Statut POS invalide.'}, status=400)
+        order.status = status
+        if status in {PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING} and not order.kitchen_printed_at:
+            order.kitchen_printed_at = timezone.now()
+        if order.table:
+            order.table.status = PosTable.Status.FREE if status not in open_statuses else PosTable.Status.OCCUPIED
+            order.table.save(update_fields=['status'])
+        order.save(update_fields=['status', 'kitchen_printed_at'])
+        return JsonResponse({'order': _pos_order_payload(order)})
+
+    if action == 'transfer_table':
+        try:
+            table = establishment.pos_tables.get(id=data.get('table_id'))
+        except (PosTable.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Table destination invalide.'}, status=400)
+        old_table = order.table
+        order.table = table
+        order.save(update_fields=['table'])
+        table.status = PosTable.Status.OCCUPIED
+        table.save(update_fields=['status'])
+        if old_table and not old_table.orders.filter(status__in=open_statuses).exclude(id=order.id).exists():
+            old_table.status = PosTable.Status.FREE
+            old_table.save(update_fields=['status'])
+        return JsonResponse({'order': _pos_order_payload(order)})
+
+    if action == 'merge_table':
+        try:
+            source = establishment.pos_tables.get(id=data.get('source_table_id'))
+        except (PosTable.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Table source invalide.'}, status=400)
+        source.orders.filter(status__in=open_statuses).update(table=order.table)
+        source.status = PosTable.Status.FREE
+        source.save(update_fields=['status'])
+        return JsonResponse({'order': _pos_order_payload(order)})
+
+    if action == 'duplicate':
+        order.duplicate_prints += 1
+        order.save(update_fields=['duplicate_prints'])
+        _write_audit(establishment, request.user, AuditLog.Action.EXPORT, 'PosOrder', f'Duplicata ticket: {order.order_number}', order.id, request=request)
+        return JsonResponse({'order': _pos_order_payload(order)})
+
+    if action == 'refund':
+        if order.status not in {PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED}:
+            return JsonResponse({'error': 'Seul un ticket paye ou transfere peut etre rembourse.'}, status=409)
+        amount = _money(data.get('amount') or order.total_amount)
+        if amount <= 0 or amount > order.total_amount - order.refunded_amount:
+            return JsonResponse({'error': 'Montant de remboursement invalide.'}, status=400)
+        order.refunded_amount += amount
+        order.status = PosOrder.Status.REFUNDED if order.refunded_amount >= order.total_amount else order.status
+        order.save(update_fields=['refunded_amount', 'status'])
+        _write_audit(establishment, request.user, AuditLog.Action.PAYMENT, 'PosOrder', f'Remboursement POS {order.order_number}: {amount} {order.currency}', order.id, request=request)
+        return JsonResponse({'order': _pos_order_payload(order)})
+
+    if action == 'void':
+        if current_staff.role != StaffMember.Role.MANAGER and not order.manager_approval_id:
+            approval = ManagerApproval.objects.create(
+                establishment=establishment,
+                reservation=order.reservation,
+                approval_type=ManagerApproval.ApprovalType.CANCELLATION,
+                amount=order.total_amount,
+                currency=order.currency,
+                reason=f'Annulation ticket POS {order.order_number}',
+                requested_by=request.user,
+            )
+            order.manager_approval = approval
+            order.save(update_fields=['manager_approval'])
+            return JsonResponse({'order': _pos_order_payload(order), 'approval_required': True})
+        order.status = PosOrder.Status.VOID
+        if order.table:
+            order.table.status = PosTable.Status.FREE
+            order.table.save(update_fields=['status'])
+        order.save(update_fields=['status'])
+        _write_audit(establishment, request.user, AuditLog.Action.CANCEL, 'PosOrder', f'Ticket annule: {order.order_number}', order.id, request=request)
+        return JsonResponse({'order': _pos_order_payload(order)})
+
+    return JsonResponse({'error': 'Action POS invalide.'}, status=400)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
+def pos_table_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        return JsonResponse({'tables': [_pos_table_payload(table) for table in establishment.pos_tables.select_related('assigned_server', 'assigned_server__user')]})
+    data = _payload(request)
+    if request.method == 'PATCH':
+        try:
+            table = establishment.pos_tables.get(id=data.get('id'))
+        except (PosTable.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Table introuvable.'}, status=404)
+        if data.get('status') in PosTable.Status.values:
+            table.status = data.get('status')
+        table.area = (data.get('area') if data.get('area') is not None else table.area).strip()
+        table.save(update_fields=['status', 'area'])
+        return JsonResponse({'table': _pos_table_payload(table)})
+    name = (data.get('name') or '').strip()
+    if not name:
+        return JsonResponse({'error': 'Nom de table obligatoire.'}, status=400)
+    assigned_server = None
+    if data.get('assigned_server_id'):
+        try:
+            assigned_server = establishment.staff_members.get(id=data.get('assigned_server_id'), role=StaffMember.Role.SERVER)
+        except (StaffMember.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Serveur invalide.'}, status=400)
+    table = PosTable.objects.create(
+        establishment=establishment,
+        name=name,
+        area=(data.get('area') or '').strip(),
+        seats=int(data.get('seats') or 2),
+        assigned_server=assigned_server,
+        position_x=int(data.get('position_x') or 0),
+        position_y=int(data.get('position_y') or 0),
+    )
+    return JsonResponse({'table': _pos_table_payload(table)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
+def pos_cash_session_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        sessions = establishment.pos_cash_sessions.select_related('server', 'server__user', 'opened_by', 'closed_by')[:30]
+        return JsonResponse({'cash_sessions': [_pos_cash_session_payload(session) for session in sessions]})
+    data = _payload(request)
+    if request.method == 'PATCH':
+        try:
+            session = establishment.pos_cash_sessions.get(id=data.get('id'))
+        except (PosCashSession.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Session caisse introuvable.'}, status=404)
+        session.status = PosCashSession.Status.CLOSED
+        session.closing_amount = _money(data.get('closing_amount') or 0)
+        session.closed_by = request.user
+        session.closed_at = timezone.now()
+        session.save(update_fields=['status', 'closing_amount', 'closed_by', 'closed_at'])
+        return JsonResponse({'cash_session': _pos_cash_session_payload(session)})
+    service = data.get('service') or PosOrder.Service.RESTAURANT
+    if service not in PosOrder.Service.values:
+        return JsonResponse({'error': 'Service caisse invalide.'}, status=400)
+    server = current_staff if current_staff.role == StaffMember.Role.SERVER else None
+    session = PosCashSession.objects.create(
+        establishment=establishment,
+        service=service,
+        station_name=(data.get('station_name') or 'Poste POS').strip(),
+        server=server,
+        opening_float=_money(data.get('opening_float') or 0),
+        currency=(data.get('currency') or establishment.default_currency).upper()[:3],
+        opened_by=request.user,
+    )
+    return JsonResponse({'cash_session': _pos_cash_session_payload(session)}, status=201)
 
 
 @csrf_exempt
@@ -2042,6 +2887,66 @@ def manager_approval_collection(request):
 
 @csrf_exempt
 @require_http_methods(['GET', 'POST', 'PATCH'])
+def purchase_request_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        requests = establishment.purchase_requests.select_related('requested_by', 'reviewed_by')[:80]
+        return JsonResponse({'purchase_requests': [_purchase_request_payload(item) for item in requests]})
+
+    data = _payload(request)
+    if request.method == 'PATCH':
+        if current_staff.role != StaffMember.Role.MANAGER:
+            return JsonResponse({'error': 'Validation reservee au Manager / Directeur.'}, status=403)
+        try:
+            purchase_request = establishment.purchase_requests.get(id=data.get('request_id'))
+        except (PurchaseRequest.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Demande d achat introuvable.'}, status=404)
+        if purchase_request.status != PurchaseRequest.Status.PENDING:
+            return JsonResponse({'error': 'Cette demande a deja ete traitee.'}, status=400)
+        status = data.get('status')
+        if status not in {PurchaseRequest.Status.APPROVED, PurchaseRequest.Status.REJECTED}:
+            return JsonResponse({'error': 'Decision d achat invalide.'}, status=400)
+        purchase_request.status = status
+        purchase_request.reviewed_by = request.user
+        purchase_request.reviewed_note = (data.get('reviewed_note') or '').strip()
+        purchase_request.reviewed_at = timezone.now()
+        purchase_request.save(update_fields=['status', 'reviewed_by', 'reviewed_note', 'reviewed_at'])
+        _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'PurchaseRequest', f'Demande achat {purchase_request.get_status_display()}: {purchase_request.item_name}', purchase_request.id, request=request)
+        _notify(establishment, f'Demande achat {purchase_request.get_status_display().lower()}', f'{purchase_request.get_service_display()} - {purchase_request.item_name}', Notification.NotificationType.STOCK, Notification.Priority.NORMAL, purchase_request.requested_by)
+        return JsonResponse({'purchase_request': _purchase_request_payload(purchase_request)})
+
+    service = data.get('service')
+    if service not in PurchaseRequest.Service.values:
+        return JsonResponse({'error': 'Service demandeur invalide.'}, status=400)
+    item_name = (data.get('item_name') or '').strip()
+    reason = (data.get('reason') or '').strip()
+    quantity = _money(data.get('quantity'))
+    estimated_amount = _money(data.get('estimated_amount'))
+    currency = (data.get('currency') or establishment.default_currency).strip().upper()
+    if not item_name or not reason:
+        return JsonResponse({'error': 'Article et motif obligatoires.'}, status=400)
+    if quantity <= 0 or estimated_amount < 0 or len(currency) != 3:
+        return JsonResponse({'error': 'Quantite, montant ou devise invalide.'}, status=400)
+    purchase_request = PurchaseRequest.objects.create(
+        establishment=establishment,
+        service=service,
+        item_name=item_name,
+        quantity=quantity,
+        estimated_amount=estimated_amount,
+        currency=currency,
+        reason=reason,
+        requested_by=request.user,
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseRequest', f'Demande achat creee: {item_name}', purchase_request.id, request=request)
+    _notify(establishment, 'Nouvelle demande d achat', f'{purchase_request.get_service_display()} - {item_name}', Notification.NotificationType.STOCK, Notification.Priority.HIGH)
+    return JsonResponse({'purchase_request': _purchase_request_payload(purchase_request)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
 def purchase_collection(request):
     current_staff = _current_staff(request)
     if current_staff is None:
@@ -2052,7 +2957,7 @@ def purchase_collection(request):
     establishment = current_staff.establishment
     if request.method == 'GET':
         suppliers = establishment.suppliers.all()
-        orders = establishment.purchase_orders.select_related('supplier', 'created_by')[:80]
+        orders = establishment.purchase_orders.select_related('supplier', 'created_by').prefetch_related('lines__product')[:80]
         return JsonResponse({
             'suppliers': [_supplier_payload(supplier) for supplier in suppliers],
             'purchase_orders': [_purchase_order_payload(order) for order in orders],
@@ -2061,16 +2966,73 @@ def purchase_collection(request):
     data = _payload(request)
     if request.method == 'PATCH':
         try:
-            order = establishment.purchase_orders.select_related('supplier').get(id=data.get('order_id'))
+            order = establishment.purchase_orders.select_related('supplier').prefetch_related('lines__product').get(id=data.get('order_id'))
         except (PurchaseOrder.DoesNotExist, ValueError, TypeError):
             return JsonResponse({'error': 'Bon de commande introuvable.'}, status=404)
         status = data.get('status') or order.status
         if status not in PurchaseOrder.Status.values:
             return JsonResponse({'error': 'Statut de commande invalide.'}, status=400)
-        order.status = status
-        order.received_at = timezone.now() if status == PurchaseOrder.Status.RECEIVED else order.received_at
-        order.save(update_fields=['status', 'received_at'])
+        if status in {PurchaseOrder.Status.PARTIALLY_RECEIVED, PurchaseOrder.Status.RECEIVED}:
+            received_items = data.get('received_items') or []
+            if not order.lines.exists():
+                return JsonResponse({'error': 'Ajoutez au moins une ligne avant de receptionner ce bon.'}, status=400)
+            received_by_product = {}
+            for item in received_items:
+                try:
+                    quantity = _money(item.get('quantity'))
+                    product_id = int(item.get('product_id'))
+                except (AttributeError, TypeError, ValueError):
+                    return JsonResponse({'error': 'Ligne de reception invalide.'}, status=400)
+                if quantity <= 0:
+                    return JsonResponse({'error': 'Les quantites recues doivent etre positives.'}, status=400)
+                received_by_product[product_id] = received_by_product.get(product_id, Decimal('0')) + quantity
+            with transaction.atomic():
+                locked_order = establishment.purchase_orders.select_for_update().get(id=order.id)
+                lines = {line.product_id: line for line in locked_order.lines.select_related('product')}
+                for product_id, quantity in received_by_product.items():
+                    line = lines.get(product_id)
+                    if line is None or line.received_quantity + quantity > line.ordered_quantity:
+                        return JsonResponse({'error': 'La quantite recue depasse la quantite commandee.'}, status=400)
+                    line.received_quantity += quantity
+                    line.save(update_fields=['received_quantity'])
+                    product = StockProduct.objects.select_for_update().get(id=product_id, establishment=establishment)
+                    product.quantity = F('quantity') + quantity
+                    product.save(update_fields=['quantity'])
+                    StockMovement.objects.create(product=product, movement_type=StockMovement.MovementType.IN, quantity=quantity, note=f'Reception {locked_order.order_number}', created_by=request.user)
+                all_received = all(line.received_quantity >= line.ordered_quantity for line in locked_order.lines.all())
+                locked_order.status = PurchaseOrder.Status.RECEIVED if all_received else PurchaseOrder.Status.PARTIALLY_RECEIVED
+                locked_order.received_at = timezone.now()
+                locked_order.save(update_fields=['status', 'received_at'])
+                order = locked_order
+        else:
+            order.status = status
+            order.save(update_fields=['status'])
         _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'PurchaseOrder', f'Bon {order.order_number}: {order.get_status_display()}', order.id, request=request)
+        _notify(establishment, 'Reception de marchandises', f'{order.order_number} - {order.get_status_display()}', Notification.NotificationType.STOCK, Notification.Priority.NORMAL)
+        return JsonResponse({'purchase_order': _purchase_order_payload(order)})
+
+    if data.get('kind') == 'line':
+        try:
+            order = establishment.purchase_orders.get(id=data.get('order_id'))
+            product = establishment.stock_products.get(id=data.get('product_id'))
+            ordered_quantity = _money(data.get('quantity'))
+            unit_cost = _money(data.get('unit_cost') or product.unit_cost)
+        except (PurchaseOrder.DoesNotExist, StockProduct.DoesNotExist, AttributeError, TypeError, ValueError):
+            return JsonResponse({'error': 'Bon ou produit de stock invalide.'}, status=400)
+        if order.status in {PurchaseOrder.Status.RECEIVED, PurchaseOrder.Status.CANCELED}:
+            return JsonResponse({'error': 'Ce bon ne peut plus etre modifie.'}, status=400)
+        if ordered_quantity <= 0 or unit_cost < 0:
+            return JsonResponse({'error': 'Quantite ou cout unitaire invalide.'}, status=400)
+        line, created = PurchaseOrderLine.objects.get_or_create(
+            purchase_order=order,
+            product=product,
+            defaults={'ordered_quantity': ordered_quantity, 'unit_cost': unit_cost},
+        )
+        if not created:
+            line.ordered_quantity += ordered_quantity
+            line.unit_cost = unit_cost
+            line.save(update_fields=['ordered_quantity', 'unit_cost'])
+        _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'PurchaseOrder', f'Ligne ajoutee au bon {order.order_number}: {product.name}', order.id, request=request)
         return JsonResponse({'purchase_order': _purchase_order_payload(order)})
 
     if data.get('kind') == 'supplier':
@@ -2114,6 +3076,18 @@ def purchase_collection(request):
         note=(data.get('note') or '').strip(),
         created_by=request.user,
     )
+    for item in data.get('items') or []:
+        try:
+            product = establishment.stock_products.get(id=item.get('product_id'))
+            ordered_quantity = _money(item.get('quantity'))
+            unit_cost = _money(item.get('unit_cost') or product.unit_cost)
+        except (StockProduct.DoesNotExist, AttributeError, TypeError, ValueError):
+            order.delete()
+            return JsonResponse({'error': 'Produit de stock invalide.'}, status=400)
+        if ordered_quantity <= 0 or unit_cost < 0:
+            order.delete()
+            return JsonResponse({'error': 'Quantite ou cout unitaire invalide.'}, status=400)
+        PurchaseOrderLine.objects.create(purchase_order=order, product=product, ordered_quantity=ordered_quantity, unit_cost=unit_cost)
     _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseOrder', f'Bon de commande cree: {order.order_number}', order.id, request=request)
     _notify(establishment, 'Bon de commande cree', f'{supplier.name} - {order.order_number}', Notification.NotificationType.STOCK, Notification.Priority.NORMAL)
     return JsonResponse({'purchase_order': _purchase_order_payload(order)}, status=201)

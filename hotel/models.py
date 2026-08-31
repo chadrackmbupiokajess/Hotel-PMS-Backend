@@ -102,6 +102,7 @@ class Guest(models.Model):
     full_name = models.CharField(max_length=160)
     phone = models.CharField(max_length=40, blank=True)
     email = models.EmailField(blank=True)
+    company = models.CharField(max_length=160, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -142,6 +143,7 @@ class Reservation(models.Model):
         CONFIRMED = 'confirmed', 'Confirmée'
         CHECKED_IN = 'checked_in', 'Check-in'
         CHECKED_OUT = 'checked_out', 'Check-out'
+        NO_SHOW = 'no_show', 'No-show'
         CANCELED = 'canceled', 'Annulée'
 
     class ReservationSource(models.TextChoices):
@@ -170,6 +172,9 @@ class Reservation(models.Model):
         choices=ReservationSource.choices,
         default=ReservationSource.WALK_IN,
     )
+    group_booking = models.ForeignKey('GroupBooking', on_delete=models.SET_NULL, null=True, blank=True, related_name='reservations')
+    actual_departure_date = models.DateField(null=True, blank=True)
+    no_show_at = models.DateTimeField(null=True, blank=True)
     status = models.CharField(
         max_length=20,
         choices=ReservationStatus.choices,
@@ -184,6 +189,51 @@ class Reservation(models.Model):
         return f'{self.guest.full_name} - {self.room.number}'
 
 
+class GroupBooking(models.Model):
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='group_bookings')
+    group_name = models.CharField(max_length=160)
+    contact_name = models.CharField(max_length=160)
+    contact_phone = models.CharField(max_length=40, blank=True)
+    contact_email = models.EmailField(blank=True)
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_group_bookings')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.group_name}'
+
+
+class WaitingListEntry(models.Model):
+    class Status(models.TextChoices):
+        WAITING = 'waiting', 'En attente'
+        CONTACTED = 'contacted', 'Contacte'
+        CONVERTED = 'converted', 'Convertie'
+        CANCELED = 'canceled', 'Annulee'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='waiting_list_entries')
+    guest_name = models.CharField(max_length=160)
+    guest_phone = models.CharField(max_length=40, blank=True)
+    guest_email = models.EmailField(blank=True)
+    company = models.CharField(max_length=160, blank=True)
+    room_category = models.CharField(max_length=80, blank=True)
+    arrival_date = models.DateField()
+    departure_date = models.DateField()
+    rooms_count = models.PositiveIntegerField(default=1)
+    notes = models.CharField(max_length=240, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.WAITING)
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_waiting_list_entries')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ('status', 'arrival_date', '-created_at')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.guest_name} - {self.get_status_display()}'
+
+
 class FolioCharge(models.Model):
     class Service(models.TextChoices):
         ACCOMMODATION = 'accommodation', 'Hebergement'
@@ -191,6 +241,7 @@ class FolioCharge(models.Model):
         BAR = 'bar', 'Bar'
         LAUNDRY = 'laundry', 'Blanchisserie'
         PAYMENT = 'payment', 'Paiement'
+        REFUND = 'refund', 'Remboursement'
 
     reservation = models.ForeignKey(
         Reservation,
@@ -208,6 +259,66 @@ class FolioCharge(models.Model):
 
     def __str__(self):
         return f'{self.reservation} - {self.description}'
+
+
+class ReservationDocument(models.Model):
+    reservation = models.ForeignKey(Reservation, on_delete=models.CASCADE, related_name='documents')
+    document_type = models.CharField(max_length=80)
+    file_name = models.CharField(max_length=180)
+    storage_reference = models.CharField(max_length=240, blank=True)
+    notes = models.CharField(max_length=240, blank=True)
+    uploaded_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.reservation} - {self.file_name}'
+
+
+class ReservationOccupant(models.Model):
+    reservation = models.ForeignKey(Reservation, on_delete=models.CASCADE, related_name='occupants')
+    full_name = models.CharField(max_length=160)
+    relationship = models.CharField(max_length=80, blank=True)
+    phone = models.CharField(max_length=40, blank=True)
+    id_reference = models.CharField(max_length=80, blank=True)
+    is_primary = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-is_primary', 'full_name')
+
+    def __str__(self):
+        return f'{self.reservation} - {self.full_name}'
+
+
+class GuestMessage(models.Model):
+    class MessageType(models.TextChoices):
+        CONFIRMATION = 'confirmation', 'Confirmation'
+        ARRIVAL_REMINDER = 'arrival_reminder', 'Rappel arrivee'
+        DEPARTURE_REMINDER = 'departure_reminder', 'Rappel depart'
+        CUSTOM = 'custom', 'Message libre'
+
+    class Status(models.TextChoices):
+        DRAFT = 'draft', 'Brouillon'
+        SENT = 'sent', 'Envoye'
+
+    reservation = models.ForeignKey(Reservation, on_delete=models.CASCADE, related_name='guest_messages')
+    message_type = models.CharField(max_length=32, choices=MessageType.choices)
+    channel = models.CharField(max_length=32, default='internal')
+    recipient = models.CharField(max_length=160, blank=True)
+    subject = models.CharField(max_length=140)
+    body = models.TextField()
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.SENT)
+    sent_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    sent_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-sent_at', '-id')
+
+    def __str__(self):
+        return f'{self.reservation} - {self.get_message_type_display()}'
 
 
 class KeyCard(models.Model):
@@ -278,6 +389,9 @@ class StockProduct(models.Model):
     min_threshold = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     unit_cost = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     currency = models.CharField(max_length=3, default='USD')
+    is_available = models.BooleanField(default=True)
+    variants = models.CharField(max_length=240, blank=True)
+    supplements = models.CharField(max_length=240, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -312,6 +426,30 @@ class StockMovement(models.Model):
         return f'{self.product.name} - {self.get_movement_type_display()} {self.quantity}'
 
 
+class PosTable(models.Model):
+    class Status(models.TextChoices):
+        FREE = 'free', 'Libre'
+        OCCUPIED = 'occupied', 'Occupee'
+        RESERVED = 'reserved', 'Reservee'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='pos_tables')
+    name = models.CharField(max_length=80)
+    area = models.CharField(max_length=80, blank=True)
+    seats = models.PositiveIntegerField(default=2)
+    assigned_server = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='assigned_pos_tables')
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.FREE)
+    position_x = models.PositiveIntegerField(default=0)
+    position_y = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('establishment', 'name')
+        ordering = ('area', 'name')
+
+    def __str__(self):
+        return f'{self.establishment.name} - Table {self.name}'
+
+
 class PosOrder(models.Model):
     class Service(models.TextChoices):
         RESTAURANT = 'restaurant', 'Restaurant'
@@ -331,8 +469,15 @@ class PosOrder(models.Model):
         ROOM_CHARGE = 'room_charge', 'Room Charge'
 
     class Status(models.TextChoices):
+        OPEN = 'open', 'Ouverte'
+        HELD = 'held', 'En attente'
+        RECEIVED = 'received', 'Recue'
+        PREPARING = 'preparing', 'En preparation'
+        READY = 'ready', 'Prete'
+        SERVED = 'served', 'Servie'
         PAID = 'paid', 'Paye'
         ROOM_CHARGED = 'room_charged', 'Transfere sur chambre'
+        REFUNDED = 'refunded', 'Remboursee'
         VOID = 'void', 'Annule'
 
     establishment = models.ForeignKey(
@@ -345,6 +490,15 @@ class PosOrder(models.Model):
     customer_type = models.CharField(max_length=20, choices=CustomerType.choices)
     payment_method = models.CharField(max_length=24, choices=PaymentMethod.choices)
     status = models.CharField(max_length=24, choices=Status.choices)
+    table = models.ForeignKey(PosTable, on_delete=models.SET_NULL, null=True, blank=True, related_name='orders')
+    assigned_server = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders_served')
+    split_payments = models.JSONField(default=list, blank=True)
+    discount_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    tip_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    refunded_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    duplicate_prints = models.PositiveIntegerField(default=0)
+    kitchen_printed_at = models.DateTimeField(null=True, blank=True)
+    manager_approval = models.ForeignKey('ManagerApproval', on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders')
     reservation = models.ForeignKey(Reservation, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders')
     room = models.ForeignKey(Room, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders')
     total_amount = models.DecimalField(max_digits=10, decimal_places=2)
@@ -368,6 +522,9 @@ class PosOrderItem(models.Model):
     service = models.CharField(max_length=24, choices=PosOrder.Service.choices)
     quantity = models.DecimalField(max_digits=10, decimal_places=2)
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)
+    preparation_note = models.CharField(max_length=180, blank=True)
+    options = models.CharField(max_length=180, blank=True)
+    supplement_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     line_total = models.DecimalField(max_digits=10, decimal_places=2)
 
     class Meta:
@@ -375,6 +532,31 @@ class PosOrderItem(models.Model):
 
     def __str__(self):
         return f'{self.order.order_number} - {self.product_name}'
+
+
+class PosCashSession(models.Model):
+    class Status(models.TextChoices):
+        OPEN = 'open', 'Ouverte'
+        CLOSED = 'closed', 'Fermee'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='pos_cash_sessions')
+    service = models.CharField(max_length=24, choices=PosOrder.Service.choices)
+    station_name = models.CharField(max_length=120)
+    server = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_cash_sessions')
+    opening_float = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    closing_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default='USD')
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
+    opened_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='opened_pos_cash_sessions')
+    opened_at = models.DateTimeField(auto_now_add=True)
+    closed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='closed_pos_cash_sessions')
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('status', '-opened_at', 'station_name')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.station_name} - {self.get_status_display()}'
 
 
 class CashClosure(models.Model):
@@ -633,6 +815,78 @@ class ManagerApproval(models.Model):
         return f'{self.establishment.name} - {self.get_approval_type_display()} - {self.get_status_display()}'
 
 
+class PurchaseRequest(models.Model):
+    class Service(models.TextChoices):
+        RECEPTION = 'reception', 'Reception'
+        RESTAURANT = 'restaurant', 'Restaurant'
+        BAR = 'bar', 'Bar'
+        HOUSEKEEPING = 'housekeeping', 'Housekeeping'
+        MAINTENANCE = 'maintenance', 'Maintenance'
+        FINANCE = 'finance', 'Finance'
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'En attente'
+        APPROVED = 'approved', 'Approuvee'
+        REJECTED = 'rejected', 'Refusee'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='purchase_requests')
+    service = models.CharField(max_length=24, choices=Service.choices)
+    item_name = models.CharField(max_length=160)
+    quantity = models.DecimalField(max_digits=10, decimal_places=2)
+    estimated_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default='USD')
+    reason = models.CharField(max_length=240)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='purchase_requests')
+    reviewed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='reviewed_purchase_requests')
+    reviewed_note = models.CharField(max_length=240, blank=True)
+    requested_at = models.DateTimeField(auto_now_add=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('status', '-requested_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.item_name} - {self.get_status_display()}'
+
+
+class ReceptionHandover(models.Model):
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='reception_handovers')
+    shift_label = models.CharField(max_length=120)
+    notes = models.TextField()
+    open_alerts = models.CharField(max_length=240, blank=True)
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='reception_handovers')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.shift_label}'
+
+
+class ReceptionCashStation(models.Model):
+    class Status(models.TextChoices):
+        OPEN = 'open', 'Ouverte'
+        CLOSED = 'closed', 'Fermee'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='reception_cash_stations')
+    name = models.CharField(max_length=120)
+    opening_float = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    currency = models.CharField(max_length=3, default='USD')
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
+    opened_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='opened_reception_cash_stations')
+    opened_at = models.DateTimeField(auto_now_add=True)
+    closed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='closed_reception_cash_stations')
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('status', '-opened_at', 'name')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.name} - {self.get_status_display()}'
+
+
 class Supplier(models.Model):
     establishment = models.ForeignKey(
         Establishment,
@@ -659,6 +913,7 @@ class PurchaseOrder(models.Model):
     class Status(models.TextChoices):
         DRAFT = 'draft', 'Brouillon'
         SENT = 'sent', 'Envoye'
+        PARTIALLY_RECEIVED = 'partially_received', 'Recu partiellement'
         RECEIVED = 'received', 'Recu'
         CANCELED = 'canceled', 'Annule'
 
@@ -684,3 +939,18 @@ class PurchaseOrder(models.Model):
 
     def __str__(self):
         return f'{self.establishment.name} - {self.order_number}'
+
+
+class PurchaseOrderLine(models.Model):
+    purchase_order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name='lines')
+    product = models.ForeignKey(StockProduct, on_delete=models.PROTECT, related_name='purchase_order_lines')
+    ordered_quantity = models.DecimalField(max_digits=10, decimal_places=2)
+    received_quantity = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    unit_cost = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+
+    class Meta:
+        unique_together = ('purchase_order', 'product')
+        ordering = ('product__name', 'id')
+
+    def __str__(self):
+        return f'{self.purchase_order.order_number} - {self.product.name}'
