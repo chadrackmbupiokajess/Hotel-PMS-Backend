@@ -1,0 +1,54 @@
+"""
+URL configuration for hotel_pms project.
+
+The `urlpatterns` list routes URLs to views. For more information please see:
+    https://docs.djangoproject.com/en/4.2/topics/http/urls/
+Examples:
+Function views
+    1. Add an import:  from my_app import views
+    2. Add a URL to urlpatterns:  path('', views.home, name='home')
+Class-based views
+    1. Add an import:  from other_app.views import Home
+    2. Add a URL to urlpatterns:  path('', Home.as_view(), name='home')
+Including another URLconf
+    1. Import the include() function: from django.urls import include, path
+    2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
+"""
+from django.contrib import admin
+from django.urls import path
+
+from hotel import views
+
+urlpatterns = [
+    path('admin/', admin.site.urls),
+    path('api/health/', views.health, name='health'),
+    path('api/auth/login/', views.login_staff, name='login_staff'),
+    path('api/auth/logout/', views.logout_staff, name='logout_staff'),
+    path('api/staff/', views.staff_collection, name='staff_collection'),
+    path('api/rooms/', views.room_collection, name='room_collection'),
+    path('api/rooms/<int:room_id>/housekeeping/', views.room_housekeeping_status, name='room_housekeeping_status'),
+    path('api/housekeeping/assignments/', views.housekeeping_assignment_collection, name='housekeeping_assignment_collection'),
+    path('api/housekeeping/checklists/', views.housekeeping_checklist_collection, name='housekeeping_checklist_collection'),
+    path('api/reservations/', views.reservation_collection, name='reservation_collection'),
+    path('api/reservations/<int:reservation_id>/', views.reservation_detail, name='reservation_detail'),
+    path('api/reservations/<int:reservation_id>/status/', views.reservation_status, name='reservation_status'),
+    path('api/reservations/<int:reservation_id>/folio/', views.folio_charge_collection, name='folio_charge_collection'),
+    path('api/reservations/<int:reservation_id>/cards/', views.key_card_collection, name='key_card_collection'),
+    path('api/cards/<int:card_id>/disable/', views.key_card_disable, name='key_card_disable'),
+    path('api/channel-manager/sync/', views.channel_manager_sync, name='channel_manager_sync'),
+    path('api/management/dashboard/', views.management_dashboard, name='management_dashboard'),
+    path('api/management/settings/', views.establishment_settings, name='establishment_settings'),
+    path('api/management/approvals/', views.manager_approval_collection, name='manager_approval_collection'),
+    path('api/purchases/', views.purchase_collection, name='purchase_collection'),
+    path('api/finance/closures/', views.cash_closure_collection, name='cash_closure_collection'),
+    path('api/pos/orders/', views.pos_order_collection, name='pos_order_collection'),
+    path('api/stocks/products/', views.stock_product_collection, name='stock_product_collection'),
+    path('api/stocks/movements/', views.stock_movement_collection, name='stock_movement_collection'),
+    path('api/maintenance/tickets/', views.maintenance_ticket_collection, name='maintenance_ticket_collection'),
+    path('api/notifications/', views.notification_collection, name='notification_collection'),
+    path('api/audit/logs/', views.audit_log_collection, name='audit_log_collection'),
+    path('api/establishments/register/', views.register_establishment, name='register_establishment'),
+    path('api/establishments/<slug:slug>/manager/', views.create_establishment_manager, name='create_establishment_manager'),
+    path('api/establishments/<slug:slug>/overview/', views.establishment_overview, name='establishment_overview'),
+    path('api/public/hotels/<slug:slug>/', views.public_establishment_site, name='public_establishment_site'),
+]
