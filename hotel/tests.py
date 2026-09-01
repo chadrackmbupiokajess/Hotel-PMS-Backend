@@ -594,6 +594,167 @@ class EstablishmentOnboardingTests(TestCase):
         self.assertEqual(HousekeepingLog.objects.filter(room_id=room_id).count(), 5)
         self.assertTrue(HousekeepingLog.objects.filter(room_id=room_id, action='incident').exists())
 
+    def test_housekeeping_role_can_manage_templates_photos_reports_and_sync(self):
+        self.register_hotel('Hotel Housekeeping Extras', 'manager@hk-extra.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '811', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Lina Cleaning',
+                'email': 'lina@hk-extra.test',
+                'password': 'password123',
+                'role': StaffMember.Role.HOUSEKEEPING,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'lina@hk-extra.test',
+                'hotel_slug': 'hotelhousekeepingextras',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        template_response = self.client.post(
+            reverse('housekeeping_template_collection'),
+            data=json.dumps({
+                'room_category_id': self.client.get(reverse('room_collection')).json()['rooms'][0]['category']['id'],
+                'linen_required': True,
+                'bathroom_required': True,
+                'minibar_required': True,
+                'equipment_required': True,
+                'security_required': True,
+                'extra_items': 'rideau, savon',
+            }),
+            content_type='application/json',
+        )
+        assignment_response = self.client.post(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'room_id': room_id, 'priority': 'high', 'note': 'Nettoyage prioritaire'}),
+            content_type='application/json',
+        )
+        photo_response = self.client.post(
+            reverse('housekeeping_photo_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'assignment_id': assignment_response.json()['assignment']['id'],
+                'photo_type': 'before',
+                'file_name': 'before-811.jpg',
+                'note': 'Avant nettoyage',
+            }),
+            content_type='application/json',
+        )
+        report_response = self.client.post(
+            reverse('housekeeping_report_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'assignment_id': assignment_response.json()['assignment']['id'],
+                'report_type': 'linen',
+                'title': 'Linge manquant',
+                'quantity': '2',
+                'note': '2 draps manquants',
+            }),
+            content_type='application/json',
+        )
+        sync_response = self.client.post(
+            reverse('housekeeping_offline_sync_collection'),
+            data=json.dumps({
+                'device_label': 'tablet-01',
+                'payload': {'room_id': room_id, 'status': 'done'},
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(template_response.status_code, 201)
+        self.assertEqual(photo_response.status_code, 201)
+        self.assertEqual(report_response.status_code, 201)
+        self.assertEqual(sync_response.status_code, 201)
+        self.assertEqual(template_response.json()['template']['extra_items'], 'rideau, savon')
+        self.assertEqual(photo_response.json()['photo']['photo_type'], 'before')
+        self.assertEqual(report_response.json()['report']['report_type'], 'linen')
+        self.assertEqual(sync_response.json()['sync']['device_label'], 'tablet-01')
+
+    def test_housekeeping_photo_accepts_data_url_payloads(self):
+        self.register_hotel('Hotel Photo Data URL', 'manager@photo-url.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '812', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Lina Cleaning',
+                'email': 'lina@photo-url.test',
+                'password': 'password123',
+                'role': StaffMember.Role.HOUSEKEEPING,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'lina@photo-url.test',
+                'hotel_slug': 'hotelphotodataurl',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        assignment_response = self.client.post(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'room_id': room_id, 'priority': 'high', 'note': 'Nettoyage avant photo'}),
+            content_type='application/json',
+        )
+        big_data_url = 'data:image/png;base64,' + ('A' * 5000)
+        response = self.client.post(
+            reverse('housekeeping_photo_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'assignment_id': assignment_response.json()['assignment']['id'],
+                'photo_type': 'before',
+                'file_name': 'before-812.png',
+                'storage_reference': big_data_url,
+                'note': 'Avant nettoyage',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertIn('data:image/png;base64,', response.json()['photo']['storage_reference'])
+
+    def test_management_dashboard_includes_housekeeping_productivity_summary(self):
+        self.register_hotel('Hotel HK Dashboard', 'manager@hk-dashboard.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '901', 'category': 'Standard', 'nightly_rate': '120', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        assignment_response = self.client.post(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'room_id': room_id, 'priority': 'normal', 'note': 'Nettoyage de routine'}),
+            content_type='application/json',
+        )
+        assignment_id = assignment_response.json()['assignment']['id']
+        assignment = self.client.patch(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'assignment_id': assignment_id, 'status': 'in_progress'}),
+            content_type='application/json',
+        )
+        self.assertEqual(assignment.status_code, 200)
+
+        dashboard = self.client.get(reverse('management_dashboard'))
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn('housekeeping_productivity', dashboard.json())
+
     def test_reception_can_create_reservation_and_run_check_in_out(self):
         self.register_hotel('Hotel Stay', 'manager@stay.test')
         room_response = self.client.post(

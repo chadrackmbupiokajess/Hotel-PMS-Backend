@@ -25,6 +25,10 @@ from .models import (
     GroupBooking,
     HousekeepingLog,
     HousekeepingChecklist,
+    HousekeepingChecklistTemplate,
+    HousekeepingFieldReport,
+    HousekeepingOfflineSync,
+    HousekeepingPhoto,
     KeyCard,
     MaintenanceTicket,
     ManagerApproval,
@@ -419,7 +423,21 @@ def _notification_payload(notification):
     }
 
 
+def _room_has_arrival_today(room):
+    return room.reservations.filter(
+        arrival_date=timezone.localdate(),
+        status__in=[
+            Reservation.ReservationStatus.PENDING,
+            Reservation.ReservationStatus.CONFIRMED,
+            Reservation.ReservationStatus.CHECKED_IN,
+        ],
+    ).exists()
+
+
 def _assignment_payload(assignment):
+    duration_minutes = None
+    if assignment.started_at and assignment.completed_at:
+        duration_minutes = round((assignment.completed_at - assignment.started_at).total_seconds() / 60)
     return {
         'id': assignment.id,
         'room': {
@@ -432,13 +450,19 @@ def _assignment_payload(assignment):
             'name': assignment.assigned_to.user.get_full_name() or assignment.assigned_to.user.email,
             'role_label': assignment.assigned_to.get_role_display(),
         } if assignment.assigned_to else None,
+        'team_name': assignment.team_name,
         'priority': assignment.priority,
         'priority_label': assignment.get_priority_display(),
+        'arrival_priority': _room_has_arrival_today(assignment.room),
         'status': assignment.status,
         'status_label': assignment.get_status_display(),
         'note': assignment.note,
         'started_at': assignment.started_at.isoformat() if assignment.started_at else None,
         'completed_at': assignment.completed_at.isoformat() if assignment.completed_at else None,
+        'duration_minutes': duration_minutes,
+        'final_validated_by': assignment.final_validated_by.get_full_name() or assignment.final_validated_by.email if assignment.final_validated_by else '',
+        'final_validated_at': assignment.final_validated_at.isoformat() if assignment.final_validated_at else None,
+        'final_validation_note': assignment.final_validation_note,
         'created_at': assignment.created_at.isoformat(),
     }
 
@@ -461,6 +485,89 @@ def _checklist_payload(checklist):
         'validated_by': checklist.validated_by.get_full_name() or checklist.validated_by.email if checklist.validated_by else '',
         'created_at': checklist.created_at.isoformat(),
     }
+
+
+def _checklist_template_payload(template):
+    return {
+        'id': template.id,
+        'room_category': {'id': template.room_category.id, 'name': template.room_category.name},
+        'linen_required': template.linen_required,
+        'bathroom_required': template.bathroom_required,
+        'minibar_required': template.minibar_required,
+        'equipment_required': template.equipment_required,
+        'security_required': template.security_required,
+        'extra_items': template.extra_items,
+        'is_active': template.is_active,
+        'created_by': template.created_by.get_full_name() or template.created_by.email if template.created_by else '',
+        'created_at': template.created_at.isoformat(),
+    }
+
+
+def _housekeeping_photo_payload(photo):
+    return {
+        'id': photo.id,
+        'room': {'id': photo.room.id, 'number': photo.room.number},
+        'assignment_id': photo.assignment_id,
+        'photo_type': photo.photo_type,
+        'photo_type_label': photo.get_photo_type_display(),
+        'file_name': photo.file_name,
+        'storage_reference': photo.storage_reference,
+        'note': photo.note,
+        'uploaded_by': photo.uploaded_by.get_full_name() or photo.uploaded_by.email if photo.uploaded_by else '',
+        'created_at': photo.created_at.isoformat(),
+    }
+
+
+def _housekeeping_report_payload(report):
+    return {
+        'id': report.id,
+        'room': {'id': report.room.id, 'number': report.room.number} if report.room else None,
+        'assignment_id': report.assignment_id,
+        'report_type': report.report_type,
+        'report_type_label': report.get_report_type_display(),
+        'title': report.title,
+        'quantity': float(report.quantity),
+        'note': report.note,
+        'status': report.status,
+        'status_label': report.get_status_display(),
+        'created_by': report.created_by.get_full_name() or report.created_by.email if report.created_by else '',
+        'created_at': report.created_at.isoformat(),
+        'resolved_at': report.resolved_at.isoformat() if report.resolved_at else None,
+    }
+
+
+def _housekeeping_sync_payload(sync):
+    return {
+        'id': sync.id,
+        'device_label': sync.device_label,
+        'payload': sync.payload,
+        'status': sync.status,
+        'status_label': sync.get_status_display(),
+        'error_message': sync.error_message,
+        'synced_by': sync.synced_by.get_full_name() or sync.synced_by.email if sync.synced_by else '',
+        'synced_at': sync.synced_at.isoformat() if sync.synced_at else None,
+        'created_at': sync.created_at.isoformat(),
+    }
+
+
+def _housekeeping_productivity(establishment):
+    assignments = establishment.room_assignments.select_related('assigned_to', 'assigned_to__user').filter(completed_at__date=timezone.localdate())
+    rows = {}
+    for assignment in assignments:
+        label = assignment.team_name or (
+            assignment.assigned_to.user.get_full_name() or assignment.assigned_to.user.email if assignment.assigned_to else 'Non affectee'
+        )
+        current = rows.setdefault(label, {'team': label, 'cleaned_rooms': 0, 'total_minutes': 0})
+        current['cleaned_rooms'] += 1
+        if assignment.started_at and assignment.completed_at:
+            current['total_minutes'] += max(round((assignment.completed_at - assignment.started_at).total_seconds() / 60), 0)
+    return [
+        {
+            **row,
+            'average_minutes': round(row['total_minutes'] / row['cleaned_rooms']) if row['cleaned_rooms'] else 0,
+        }
+        for row in rows.values()
+    ]
 
 
 def _approval_payload(approval):
@@ -787,6 +894,12 @@ def _management_summary(establishment):
     gross_total = accommodation_total + service_totals[FolioCharge.Service.RESTAURANT] + service_totals[FolioCharge.Service.BAR] + service_totals[FolioCharge.Service.LAUNDRY]
     taxable_total = gross_total * Decimal(str(establishment.tax_rate)) / Decimal('100')
     stock_products = establishment.stock_products.all()
+    housekeeping_assignments = establishment.room_assignments.select_related('room', 'assigned_to', 'assigned_to__user')
+    housekeeping_summary = {
+        'open_assignments': housekeeping_assignments.exclude(status__in=[RoomAssignment.Status.DONE, RoomAssignment.Status.CANCELED]).count(),
+        'done_today': housekeeping_assignments.filter(completed_at__date=timezone.localdate(), status=RoomAssignment.Status.DONE).count(),
+        'productivity': _housekeeping_productivity(establishment),
+    }
     return {
         'finance': {
             'accommodation_revenue': float(accommodation_total),
@@ -819,6 +932,7 @@ def _management_summary(establishment):
             'urgent': establishment.maintenance_tickets.exclude(status=MaintenanceTicket.Status.RESOLVED).filter(priority=MaintenanceTicket.Priority.URGENT).count(),
             'resolved': establishment.maintenance_tickets.filter(status=MaintenanceTicket.Status.RESOLVED).count(),
         },
+        'housekeeping': housekeeping_summary,
     }
 
 
@@ -1029,7 +1143,13 @@ def room_collection(request):
                     {
                         'id': room.id,
                         'number': room.number,
-                        'category': room.category.name,
+                        'category': {
+                            'id': room.category.id,
+                            'name': room.category.name,
+                            'nightly_rate': float(room.category.nightly_rate),
+                            'currency': room.category.currency,
+                        },
+                        'category_name': room.category.name,
                         'nightly_rate': float(room.category.nightly_rate),
                         'currency': room.category.currency,
                         'status': room.status,
@@ -1080,7 +1200,13 @@ def room_collection(request):
             'room': {
                 'id': room.id,
                 'number': room.number,
-                'category': room.category.name,
+                'category': {
+                    'id': room.category.id,
+                    'name': room.category.name,
+                    'nightly_rate': float(room.category.nightly_rate),
+                    'currency': room.category.currency,
+                },
+                'category_name': room.category.name,
                 'nightly_rate': float(room.category.nightly_rate),
                 'currency': room.category.currency,
                 'status': room.status,
@@ -1203,9 +1329,20 @@ def housekeeping_assignment_collection(request):
     data = _payload(request)
     if request.method == 'PATCH':
         try:
-            assignment = establishment.room_assignments.select_related('room', 'room__category', 'assigned_to', 'assigned_to__user').get(id=data.get('assignment_id'))
+            assignment = establishment.room_assignments.select_related('room', 'room__category', 'assigned_to', 'assigned_to__user', 'final_validated_by').get(id=data.get('assignment_id'))
         except (RoomAssignment.DoesNotExist, ValueError, TypeError):
             return JsonResponse({'error': 'Affectation introuvable.'}, status=404)
+        if data.get('action') == 'final_validate':
+            if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.HOUSEKEEPING}:
+                return JsonResponse({'error': 'Validation finale reservee a la Gouvernante ou au Manager.'}, status=403)
+            if assignment.status != RoomAssignment.Status.DONE:
+                return JsonResponse({'error': 'La chambre doit etre terminee avant validation finale.'}, status=409)
+            assignment.final_validated_by = request.user
+            assignment.final_validated_at = timezone.now()
+            assignment.final_validation_note = (data.get('final_validation_note') or '').strip()
+            assignment.save(update_fields=['final_validated_by', 'final_validated_at', 'final_validation_note'])
+            _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'RoomAssignment', f'Validation finale chambre {assignment.room.number}', assignment.id, request=request)
+            return JsonResponse({'assignment': _assignment_payload(assignment)})
         status = data.get('status') or assignment.status
         if status not in RoomAssignment.Status.values:
             return JsonResponse({'error': 'Statut affectation invalide.'}, status=400)
@@ -1229,12 +1366,15 @@ def housekeeping_assignment_collection(request):
         except (StaffMember.DoesNotExist, ValueError, TypeError):
             return JsonResponse({'error': 'Employe housekeeping invalide.'}, status=400)
     priority = data.get('priority') or RoomAssignment.Priority.NORMAL
+    if _room_has_arrival_today(room) and priority == RoomAssignment.Priority.NORMAL:
+        priority = RoomAssignment.Priority.HIGH
     if priority not in RoomAssignment.Priority.values:
         return JsonResponse({'error': 'Priorite affectation invalide.'}, status=400)
     assignment = RoomAssignment.objects.create(
         establishment=establishment,
         room=room,
         assigned_to=assigned_to,
+        team_name=(data.get('team_name') or '').strip(),
         priority=priority,
         note=(data.get('note') or '').strip(),
         created_by=request.user,
@@ -1295,6 +1435,174 @@ def housekeeping_checklist_collection(request):
         assignment.save(update_fields=['status', 'completed_at'])
     _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'HousekeepingChecklist', f'Checklist chambre {room.number}: {checklist.score}/5', checklist.id, request=request)
     return JsonResponse({'checklist': _checklist_payload(checklist), 'assignment': _assignment_payload(assignment) if assignment else None}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def housekeeping_template_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        templates = establishment.housekeeping_checklist_templates.select_related('room_category', 'created_by')[:60]
+        return JsonResponse({'templates': [_checklist_template_payload(template) for template in templates]})
+
+    data = _payload(request)
+    try:
+        room_category = establishment.room_categories.get(id=data.get('room_category_id'))
+    except (RoomCategory.DoesNotExist, ValueError, TypeError):
+        return JsonResponse({'error': 'Type de chambre invalide.'}, status=400)
+    template = HousekeepingChecklistTemplate.objects.create(
+        establishment=establishment,
+        room_category=room_category,
+        linen_required=bool(data.get('linen_required', True)),
+        bathroom_required=bool(data.get('bathroom_required', True)),
+        minibar_required=bool(data.get('minibar_required', True)),
+        equipment_required=bool(data.get('equipment_required', True)),
+        security_required=bool(data.get('security_required', True)),
+        extra_items=(data.get('extra_items') or '').strip(),
+        created_by=request.user,
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'HousekeepingChecklistTemplate', f'Modele checklist {room_category.name}', template.id, request=request)
+    return JsonResponse({'template': _checklist_template_payload(template)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def housekeeping_photo_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        photos = establishment.housekeeping_photos.select_related('room', 'uploaded_by')[:60]
+        return JsonResponse({'photos': [_housekeeping_photo_payload(photo) for photo in photos]})
+
+    data = _payload(request)
+    try:
+        room = establishment.rooms.get(id=data.get('room_id'))
+    except (Room.DoesNotExist, ValueError, TypeError):
+        return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+    photo_type = data.get('photo_type') or HousekeepingPhoto.PhotoType.INCIDENT
+    if photo_type not in HousekeepingPhoto.PhotoType.values:
+        return JsonResponse({'error': 'Type de photo invalide.'}, status=400)
+    file_name = (data.get('file_name') or '').strip()
+    if not file_name:
+        return JsonResponse({'error': 'Nom du fichier photo obligatoire.'}, status=400)
+    assignment = None
+    if data.get('assignment_id'):
+        assignment = establishment.room_assignments.filter(id=data.get('assignment_id'), room=room).first()
+    photo = HousekeepingPhoto.objects.create(
+        establishment=establishment,
+        room=room,
+        assignment=assignment,
+        photo_type=photo_type,
+        file_name=file_name,
+        storage_reference=(data.get('storage_reference') or '').strip(),
+        note=(data.get('note') or '').strip(),
+        uploaded_by=request.user,
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'HousekeepingPhoto', f'Photo {photo.get_photo_type_display()} chambre {room.number}', photo.id, request=request)
+    return JsonResponse({'photo': _housekeeping_photo_payload(photo)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
+def housekeeping_report_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        reports = establishment.housekeeping_field_reports.select_related('room', 'created_by')[:80]
+        return JsonResponse({'reports': [_housekeeping_report_payload(report) for report in reports]})
+
+    data = _payload(request)
+    if request.method == 'PATCH':
+        try:
+            report = establishment.housekeeping_field_reports.select_related('room', 'created_by').get(id=data.get('report_id'))
+        except (HousekeepingFieldReport.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Signalement introuvable.'}, status=404)
+        status = data.get('status') or report.status
+        if status not in HousekeepingFieldReport.Status.values:
+            return JsonResponse({'error': 'Statut signalement invalide.'}, status=400)
+        report.status = status
+        report.resolved_at = timezone.now() if status == HousekeepingFieldReport.Status.RESOLVED else None
+        report.save(update_fields=['status', 'resolved_at'])
+        return JsonResponse({'report': _housekeeping_report_payload(report)})
+
+    room = None
+    if data.get('room_id'):
+        try:
+            room = establishment.rooms.get(id=data.get('room_id'))
+        except (Room.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+    report_type = data.get('report_type') or HousekeepingFieldReport.ReportType.INCIDENT
+    if report_type not in HousekeepingFieldReport.ReportType.values:
+        return JsonResponse({'error': 'Type de signalement invalide.'}, status=400)
+    title = (data.get('title') or '').strip()
+    if not title:
+        return JsonResponse({'error': 'Titre du signalement obligatoire.'}, status=400)
+    try:
+        quantity = _money(data.get('quantity') or 0)
+    except (InvalidOperation, ValueError):
+        return JsonResponse({'error': 'Quantite invalide.'}, status=400)
+    assignment = None
+    if data.get('assignment_id') and room:
+        assignment = establishment.room_assignments.filter(id=data.get('assignment_id'), room=room).first()
+    report = HousekeepingFieldReport.objects.create(
+        establishment=establishment,
+        room=room,
+        assignment=assignment,
+        report_type=report_type,
+        title=title,
+        quantity=quantity,
+        note=(data.get('note') or '').strip(),
+        created_by=request.user,
+    )
+    _notify(establishment, f'Signalement housekeeping: {title}', report.note or report.get_report_type_display(), Notification.NotificationType.HOUSEKEEPING, Notification.Priority.HIGH)
+    _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'HousekeepingFieldReport', f'Signalement {report.get_report_type_display()}: {title}', report.id, request=request)
+    return JsonResponse({'report': _housekeeping_report_payload(report)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def housekeeping_offline_sync_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        syncs = establishment.housekeeping_offline_syncs.select_related('synced_by')[:50]
+        return JsonResponse({'syncs': [_housekeeping_sync_payload(sync) for sync in syncs]})
+
+    data = _payload(request)
+    device_label = (data.get('device_label') or '').strip()
+    if not device_label:
+        return JsonResponse({'error': 'Nom appareil obligatoire.'}, status=400)
+    sync = HousekeepingOfflineSync.objects.create(
+        establishment=establishment,
+        device_label=device_label,
+        payload=data.get('payload') if isinstance(data.get('payload'), dict) else {},
+        status=HousekeepingOfflineSync.Status.SYNCED,
+        synced_by=request.user,
+        synced_at=timezone.now(),
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'HousekeepingOfflineSync', f'Synchronisation mobile {device_label}', sync.id, request=request)
+    return JsonResponse({'sync': _housekeeping_sync_payload(sync)}, status=201)
 
 
 @csrf_exempt
@@ -2093,6 +2401,7 @@ def management_dashboard(request):
     return JsonResponse(
         {
             'summary': _management_summary(establishment),
+            'housekeeping_productivity': _housekeeping_productivity(establishment),
             'products': [_stock_product_payload(product) for product in products],
             'critical_products': [_stock_product_payload(product) for product in products.filter(quantity__lte=F('min_threshold'))],
             'movements': [_stock_movement_payload(movement) for movement in movements],
@@ -3109,6 +3418,7 @@ def audit_log_collection(request):
 def establishment_overview(request, slug):
     establishment = get_object_or_404(Establishment, slug=slug)
     rooms = establishment.rooms.select_related('category')
+    categories = establishment.room_categories.all()
     return JsonResponse(
         {
             'id': establishment.id,
@@ -3124,6 +3434,17 @@ def establishment_overview(request, slug):
             'is_public': establishment.is_public,
             'manager_configured': establishment.staff_members.filter(role=StaffMember.Role.MANAGER).exists(),
             'room_stats': _room_stats(establishment),
+            'room_categories': [
+                {
+                    'id': category.id,
+                    'name': category.name,
+                    'nightly_rate': float(category.nightly_rate),
+                    'currency': category.currency,
+                    'rooms': category.rooms.count(),
+                    'available_rooms': category.rooms.filter(status=Room.RoomStatus.AVAILABLE).count(),
+                }
+                for category in categories
+            ],
             'rooms': [
                 {
                     'id': room.id,

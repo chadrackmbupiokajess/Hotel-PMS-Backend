@@ -265,7 +265,7 @@ class ReservationDocument(models.Model):
     reservation = models.ForeignKey(Reservation, on_delete=models.CASCADE, related_name='documents')
     document_type = models.CharField(max_length=80)
     file_name = models.CharField(max_length=180)
-    storage_reference = models.CharField(max_length=240, blank=True)
+    storage_reference = models.TextField(blank=True)
     notes = models.CharField(max_length=240, blank=True)
     uploaded_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -735,11 +735,15 @@ class RoomAssignment(models.Model):
     )
     room = models.ForeignKey(Room, on_delete=models.CASCADE, related_name='assignments')
     assigned_to = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='room_assignments')
+    team_name = models.CharField(max_length=120, blank=True)
     priority = models.CharField(max_length=20, choices=Priority.choices, default=Priority.NORMAL)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.TODO)
     note = models.CharField(max_length=240, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    final_validated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='final_validated_room_assignments')
+    final_validated_at = models.DateTimeField(null=True, blank=True)
+    final_validation_note = models.CharField(max_length=240, blank=True)
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='created_room_assignments')
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -777,6 +781,106 @@ class HousekeepingChecklist(models.Model):
 
     def __str__(self):
         return f'{self.establishment.name} - Checklist chambre {self.room.number}'
+
+
+class HousekeepingChecklistTemplate(models.Model):
+    establishment = models.ForeignKey(
+        Establishment,
+        on_delete=models.CASCADE,
+        related_name='housekeeping_checklist_templates',
+    )
+    room_category = models.ForeignKey(RoomCategory, on_delete=models.CASCADE, related_name='housekeeping_checklist_templates')
+    linen_required = models.BooleanField(default=True)
+    bathroom_required = models.BooleanField(default=True)
+    minibar_required = models.BooleanField(default=True)
+    equipment_required = models.BooleanField(default=True)
+    security_required = models.BooleanField(default=True)
+    extra_items = models.CharField(max_length=360, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('room_category__name', '-created_at')
+
+    def __str__(self):
+        return f'{self.establishment.name} - Checklist {self.room_category.name}'
+
+
+class HousekeepingPhoto(models.Model):
+    class PhotoType(models.TextChoices):
+        BEFORE = 'before', 'Avant'
+        AFTER = 'after', 'Apres'
+        INCIDENT = 'incident', 'Incident'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='housekeeping_photos')
+    room = models.ForeignKey(Room, on_delete=models.CASCADE, related_name='housekeeping_photos')
+    assignment = models.ForeignKey(RoomAssignment, on_delete=models.SET_NULL, null=True, blank=True, related_name='photos')
+    photo_type = models.CharField(max_length=20, choices=PhotoType.choices)
+    file_name = models.CharField(max_length=180)
+    storage_reference = models.TextField(blank=True)
+    note = models.CharField(max_length=240, blank=True)
+    uploaded_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - Photo {self.room.number} - {self.get_photo_type_display()}'
+
+
+class HousekeepingFieldReport(models.Model):
+    class ReportType(models.TextChoices):
+        LINEN = 'linen', 'Linge'
+        LOST_ITEM = 'lost_item', 'Objet oublie'
+        CONSUMABLE = 'consumable', 'Consommable'
+        INCIDENT = 'incident', 'Incident'
+
+    class Status(models.TextChoices):
+        OPEN = 'open', 'Ouvert'
+        IN_PROGRESS = 'in_progress', 'En cours'
+        RESOLVED = 'resolved', 'Resolu'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='housekeeping_field_reports')
+    room = models.ForeignKey(Room, on_delete=models.SET_NULL, null=True, blank=True, related_name='housekeeping_field_reports')
+    assignment = models.ForeignKey(RoomAssignment, on_delete=models.SET_NULL, null=True, blank=True, related_name='field_reports')
+    report_type = models.CharField(max_length=24, choices=ReportType.choices)
+    title = models.CharField(max_length=160)
+    quantity = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    note = models.CharField(max_length=240, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.OPEN)
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='housekeeping_field_reports')
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('status', '-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.get_report_type_display()} - {self.title}'
+
+
+class HousekeepingOfflineSync(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'En attente'
+        SYNCED = 'synced', 'Synchronise'
+        FAILED = 'failed', 'Echec'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='housekeeping_offline_syncs')
+    device_label = models.CharField(max_length=120)
+    payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.SYNCED)
+    error_message = models.CharField(max_length=240, blank=True)
+    synced_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    synced_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - Sync {self.device_label} - {self.get_status_display()}'
 
 
 class ManagerApproval(models.Model):
