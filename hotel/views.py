@@ -2864,6 +2864,8 @@ def pos_table_collection(request):
         table.area = (data.get('area') if data.get('area') is not None else table.area).strip()
         table.save(update_fields=['status', 'area'])
         return JsonResponse({'table': _pos_table_payload(table)})
+    if current_staff.role != StaffMember.Role.MANAGER:
+        return JsonResponse({'error': 'La creation des tables est reservee au Manager / Directeur.'}, status=403)
     name = (data.get('name') or '').strip()
     if not name:
         return JsonResponse({'error': 'Nom de table obligatoire.'}, status=400)

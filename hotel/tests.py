@@ -3,7 +3,7 @@ import json
 from django.test import TestCase
 from django.urls import reverse
 
-from .models import CashClosure, Establishment, FolioCharge, HousekeepingLog, KeyCard, MaintenanceTicket, PosOrder, Room, StaffMember, StockProduct
+from .models import CashClosure, Establishment, FolioCharge, HousekeepingLog, KeyCard, MaintenanceTicket, PosOrder, PosTable, Room, StaffMember, StockProduct
 
 
 class EstablishmentOnboardingTests(TestCase):
@@ -890,6 +890,73 @@ class EstablishmentOnboardingTests(TestCase):
         response = self.client.get(reverse('reservation_collection'))
 
         self.assertEqual(response.status_code, 403)
+
+    def test_manager_creates_pos_table_and_server_cannot_create_it(self):
+        self.register_hotel('Hotel POS Table RBAC', 'manager@pos-table-rbac.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Table Manager',
+                'email': 'manager-table@pos-table-rbac.test',
+                'password': 'password123',
+                'role': StaffMember.Role.MANAGER,
+            }),
+            content_type='application/json',
+        )
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Table Server',
+                'email': 'server-table@pos-table-rbac.test',
+                'password': 'password123',
+                'role': StaffMember.Role.SERVER,
+            }),
+            content_type='application/json',
+        )
+
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'manager-table@pos-table-rbac.test',
+                'hotel_slug': 'hotelpostablerbac',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        manager_response = self.client.post(
+            reverse('pos_table_collection'),
+            data=json.dumps({
+                'name': 'Table 12',
+                'area': 'Restaurant',
+                'seats': '4',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(manager_response.status_code, 201)
+        self.assertEqual(PosTable.objects.filter(name='Table 12').count(), 1)
+
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'server-table@pos-table-rbac.test',
+                'hotel_slug': 'hotelpostablerbac',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        server_response = self.client.post(
+            reverse('pos_table_collection'),
+            data=json.dumps({
+                'name': 'Table 13',
+                'area': 'Restaurant',
+                'seats': '2',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(server_response.status_code, 403)
+        self.assertEqual(PosTable.objects.filter(name='Table 13').count(), 0)
 
     def test_server_can_create_paid_pos_order_and_stock_is_decremented(self):
         self.register_hotel('Hotel POS Paid', 'manager@pos-paid.test')
