@@ -119,6 +119,8 @@ class StaffMember(models.Model):
         SERVER = 'server', 'Serveur / Barman'
         HOUSEKEEPING = 'housekeeping', 'Gouvernante'
         ACCOUNTANT = 'accountant', 'Comptable'
+        KITCHEN = 'kitchen', 'Cuisine'
+        MAINTENANCE = 'maintenance_staff', 'Maintenance'
 
     establishment = models.ForeignKey(
         Establishment,
@@ -180,6 +182,7 @@ class Reservation(models.Model):
         choices=ReservationStatus.choices,
         default=ReservationStatus.PENDING,
     )
+    guest_access_code = models.CharField(max_length=12, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -252,6 +255,13 @@ class FolioCharge(models.Model):
     description = models.CharField(max_length=180)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     currency = models.CharField(max_length=3, default='USD')
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='folio_charges_created',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -504,6 +514,7 @@ class PosOrder(models.Model):
     total_amount = models.DecimalField(max_digits=10, decimal_places=2)
     currency = models.CharField(max_length=3, default='USD')
     note = models.CharField(max_length=240, blank=True)
+    placed_by_guest = models.BooleanField(default=False)
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -641,6 +652,51 @@ class HousekeepingLog(models.Model):
 
     def __str__(self):
         return f'{self.establishment.name} - Chambre {self.room.number} - {self.get_action_display()}'
+
+
+class GuestRequest(models.Model):
+    """Demande de service non-marchande initiee par un client depuis sa chambre
+    (serviettes, nettoyage, intervention technique, appel reception...), a
+    distinguer d'une PosOrder qui porte toujours un montant facturable.
+    """
+
+    class RequestType(models.TextChoices):
+        TOWELS = 'towels', 'Serviettes / linge'
+        CLEANING = 'cleaning', 'Nettoyage de la chambre'
+        MAINTENANCE = 'maintenance', 'Intervention technique'
+        RECEPTION = 'reception', 'Appel reception'
+        OTHER = 'other', 'Autre demande'
+
+    class Status(models.TextChoices):
+        NEW = 'new', 'Nouvelle'
+        ACKNOWLEDGED = 'acknowledged', 'Prise en compte'
+        IN_PROGRESS = 'in_progress', 'En cours'
+        DONE = 'done', 'Terminee'
+        CANCELLED = 'cancelled', 'Annulee'
+
+    establishment = models.ForeignKey(
+        Establishment,
+        on_delete=models.CASCADE,
+        related_name='guest_requests',
+    )
+    reservation = models.ForeignKey(
+        Reservation,
+        on_delete=models.CASCADE,
+        related_name='guest_requests',
+    )
+    room = models.ForeignKey(Room, on_delete=models.SET_NULL, null=True, blank=True, related_name='guest_requests')
+    request_type = models.CharField(max_length=24, choices=RequestType.choices)
+    message = models.CharField(max_length=280, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.NEW)
+    handled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ('status', '-created_at')
+
+    def __str__(self):
+        return f'{self.establishment.name} - Chambre {self.room_id and self.room.number} - {self.get_request_type_display()}'
 
 
 class AuditLog(models.Model):

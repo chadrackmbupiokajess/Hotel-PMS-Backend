@@ -1,13 +1,15 @@
 import json
 import hashlib
 import re
+import secrets
+import string
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
 from django.db import transaction
-from django.db.models import F, Q, Sum
+from django.db.models import F, Prefetch, Q, Sum
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
@@ -23,6 +25,7 @@ from .models import (
     FolioCharge,
     Guest,
     GroupBooking,
+    GuestRequest,
     HousekeepingLog,
     HousekeepingChecklist,
     HousekeepingChecklistTemplate,
@@ -63,6 +66,7 @@ ROLE_MODULES = {
         'Reception',
         'Reservations',
         'POS',
+        'Cuisine',
         'Housekeeping',
         'Maintenance',
         'Clients',
@@ -76,6 +80,21 @@ ROLE_MODULES = {
     StaffMember.Role.SERVER: ['POS', 'Clients'],
     StaffMember.Role.HOUSEKEEPING: ['Housekeeping', 'Maintenance'],
     StaffMember.Role.ACCOUNTANT: ['Finance', 'Rapports', 'Stocks'],
+    StaffMember.Role.KITCHEN: ['Cuisine'],
+    StaffMember.Role.MAINTENANCE: ['Maintenance'],
+}
+
+# Cle = type de GuestRequest (demande client hors commande facturable), valeur =
+# module RBAC habilite a la traiter. Sert au routage automatique cote staff :
+# une Gouvernante ne voit que serviettes/nettoyage, la Maintenance ne voit que
+# les interventions techniques, la Reception recoit les appels et demandes
+# diverses. Le Manager/Directeur voit tout via son acces a tous les modules.
+GUEST_REQUEST_MODULE = {
+    GuestRequest.RequestType.TOWELS: 'Housekeeping',
+    GuestRequest.RequestType.CLEANING: 'Housekeeping',
+    GuestRequest.RequestType.MAINTENANCE: 'Maintenance',
+    GuestRequest.RequestType.RECEPTION: 'Reception',
+    GuestRequest.RequestType.OTHER: 'Reception',
 }
 
 
@@ -210,6 +229,7 @@ def _reservation_payload(reservation):
         'source_label': reservation.get_source_display(),
         'status': reservation.status,
         'status_label': reservation.get_status_display(),
+        'guest_access_code': reservation.guest_access_code,
         'actual_departure_date': reservation.actual_departure_date.isoformat() if reservation.actual_departure_date else None,
         'no_show_at': reservation.no_show_at.isoformat() if reservation.no_show_at else None,
         'group_booking': {
@@ -225,6 +245,8 @@ def _reservation_payload(reservation):
                 'description': charge.description,
                 'amount': float(charge.amount),
                 'currency': charge.currency,
+                'created_by': charge.created_by.get_full_name() or charge.created_by.username if charge.created_by else '',
+                'created_at': charge.created_at.isoformat(),
             }
             for charge in reservation.folio_charges.all()
         ],
@@ -374,6 +396,25 @@ def _maintenance_ticket_payload(ticket):
         } if ticket.room else None,
         'created_at': ticket.created_at.isoformat(),
         'resolved_at': ticket.resolved_at.isoformat() if ticket.resolved_at else None,
+    }
+
+
+def _guest_request_payload(guest_request):
+    return {
+        'id': guest_request.id,
+        'request_type': guest_request.request_type,
+        'request_type_label': guest_request.get_request_type_display(),
+        'message': guest_request.message,
+        'status': guest_request.status,
+        'status_label': guest_request.get_status_display(),
+        'room': {
+            'id': guest_request.room.id,
+            'number': guest_request.room.number,
+        } if guest_request.room else None,
+        'guest_name': guest_request.reservation.guest.full_name if guest_request.reservation_id else '',
+        'handled_by': (guest_request.handled_by.get_full_name() or guest_request.handled_by.username) if guest_request.handled_by_id else '',
+        'created_at': guest_request.created_at.isoformat(),
+        'resolved_at': guest_request.resolved_at.isoformat() if guest_request.resolved_at else None,
     }
 
 
@@ -760,6 +801,7 @@ def _pos_order_payload(order):
         'total_amount': float(order.total_amount),
         'currency': order.currency,
         'note': order.note,
+        'placed_by_guest': order.placed_by_guest,
         'created_by': order.created_by.get_full_name() or order.created_by.email if order.created_by else '',
         'created_at': order.created_at.isoformat(),
         'items': [_pos_order_item_payload(item) for item in order.items.all()],
@@ -792,6 +834,15 @@ def _pos_order_number(establishment):
     prefix = timezone.localdate().strftime('POS-%Y%m%d')
     count = establishment.pos_orders.filter(order_number__startswith=prefix).count() + 1
     return f'{prefix}-{count:04d}'
+
+
+def _generate_guest_access_code(establishment):
+    alphabet = string.ascii_uppercase + string.digits
+    for _ in range(20):
+        candidate = ''.join(secrets.choice(alphabet) for _ in range(6))
+        if not establishment.reservations.filter(guest_access_code=candidate).exists():
+            return candidate
+    return secrets.token_hex(4).upper()
 
 
 def _pos_consumption_report(establishment):
@@ -874,7 +925,7 @@ def _cash_summary(establishment):
 
 
 def _management_summary(establishment):
-    reservations = establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related('folio_charges')
+    reservations = establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')))
     accommodation_total = Decimal('0')
     deposit_total = Decimal('0')
     balance_total = Decimal('0')
@@ -1615,7 +1666,9 @@ def reservation_collection(request):
         return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
 
     if request.method == 'GET':
-        reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category')
+        reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related(
+            Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')),
+        )
         return JsonResponse({'reservations': [_reservation_payload(reservation) for reservation in reservations]})
 
     data = _payload(request)
@@ -1842,7 +1895,7 @@ def reservation_detail(request, reservation_id):
         return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
 
     reservation = get_object_or_404(
-        Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related('folio_charges', 'key_cards'),
+        Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards'),
         id=reservation_id,
         establishment=current_staff.establishment,
     )
@@ -1947,10 +2000,12 @@ def reservation_status(request, reservation_id):
         if reservation.room.status != Room.RoomStatus.AVAILABLE:
             return JsonResponse({'error': 'La chambre n est pas disponible.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CHECKED_IN
+        if not reservation.guest_access_code:
+            reservation.guest_access_code = _generate_guest_access_code(current_staff.establishment)
         reservation.room.status = Room.RoomStatus.OCCUPIED
         reservation.room.housekeeping_status = Room.HousekeepingStatus.INSPECTED
         reservation.room.save(update_fields=['status', 'housekeeping_status'])
-        reservation.save(update_fields=['status'])
+        reservation.save(update_fields=['status', 'guest_access_code'])
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
     if action == 'check_out':
@@ -2027,7 +2082,7 @@ def folio_charge_collection(request, reservation_id):
         return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
 
     reservation = get_object_or_404(
-        Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related('folio_charges', 'key_cards'),
+        Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards'),
         id=reservation_id,
         establishment=current_staff.establishment,
     )
@@ -2053,6 +2108,7 @@ def folio_charge_collection(request, reservation_id):
         description=description,
         amount=amount,
         currency=reservation.currency,
+        created_by=request.user,
     )
     reservation.refresh_from_db()
     _write_audit(current_staff.establishment, request.user, AuditLog.Action.PAYMENT if service in {FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND} else AuditLog.Action.UPDATE, 'FolioCharge', f'{description}: {amount} {reservation.currency}', reservation.id, request=request)
@@ -2150,7 +2206,7 @@ def key_card_collection(request, reservation_id):
         return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
 
     reservation = get_object_or_404(
-        Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related('folio_charges', 'key_cards'),
+        Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards'),
         id=reservation_id,
         establishment=current_staff.establishment,
     )
@@ -2193,7 +2249,7 @@ def key_card_disable(request, card_id):
     )
     card.status = KeyCard.CardStatus.DISABLED
     card.save(update_fields=['status'])
-    reservation = Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related('folio_charges', 'key_cards').get(id=card.reservation_id)
+    reservation = Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards').get(id=card.reservation_id)
     return JsonResponse({'reservation': _reservation_payload(reservation)})
 
 
@@ -2206,7 +2262,7 @@ def reception_today(request):
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
     today = timezone.localdate()
-    reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related('folio_charges', 'key_cards', 'documents', 'occupants', 'guest_messages')
+    reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards', 'documents', 'occupants', 'guest_messages')
     arrivals = reservations.filter(arrival_date=today).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED])
     departures = reservations.filter(departure_date=today).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED])
     alerts = []
@@ -2550,10 +2606,12 @@ def pos_order_collection(request):
 
     if request.method == 'GET':
         orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product')[:40]
+        checked_in_reservations = establishment.reservations.select_related('room', 'guest', 'room__category').filter(status=Reservation.ReservationStatus.CHECKED_IN)
         return JsonResponse({
             'products': [_stock_product_payload(product) for product in products],
             'orders': [_pos_order_payload(order) for order in orders],
             'tables': [_pos_table_payload(table) for table in establishment.pos_tables.select_related('assigned_server', 'assigned_server__user')],
+            'checked_in_reservations': [_reservation_payload(reservation) for reservation in checked_in_reservations],
             'cash_sessions': [_pos_cash_session_payload(session) for session in establishment.pos_cash_sessions.select_related('server', 'server__user', 'opened_by', 'closed_by')[:20]],
             'consumption_report': _pos_consumption_report(establishment),
         })
@@ -2843,6 +2901,56 @@ def pos_order_detail(request, order_id):
 
 
 @csrf_exempt
+@require_http_methods(['GET', 'PATCH'])
+def kitchen_ticket_collection(request):
+    """Ecran Cuisine : uniquement les commandes food (service=Restaurant, quel
+    que soit le client - salle ou Room Service), sans acces aux tables, aux
+    paiements ni a l'annulation qui restent du perimetre Serveur/Barman (POS).
+    La Cuisine fait progresser une commande jusqu'a 'Prete' ; c'est ensuite le
+    Serveur (salle) ou le Room Service (chambre) qui la marque 'Servie'."""
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Cuisine' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Cuisine ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    active_statuses = [PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY]
+
+    if request.method == 'GET':
+        orders = establishment.pos_orders.filter(
+            service=PosOrder.Service.RESTAURANT,
+            status__in=active_statuses,
+        ).select_related('room', 'reservation', 'table').prefetch_related('items', 'items__product').order_by('created_at')
+        history = establishment.pos_orders.filter(
+            service=PosOrder.Service.RESTAURANT,
+            status=PosOrder.Status.SERVED,
+        ).select_related('room', 'table').prefetch_related('items', 'items__product').order_by('-created_at')[:15]
+        return JsonResponse({
+            'tickets': [_pos_order_payload(order) for order in orders],
+            'history': [_pos_order_payload(order) for order in history],
+        })
+
+    data = _payload(request)
+    try:
+        order = establishment.pos_orders.get(id=data.get('order_id'), service=PosOrder.Service.RESTAURANT)
+    except (PosOrder.DoesNotExist, ValueError, TypeError):
+        return JsonResponse({'error': 'Commande introuvable.'}, status=404)
+
+    status = data.get('status')
+    # La Cuisine ne peut faire avancer une commande que jusqu'a "Prete" : la
+    # remise en salle ou en chambre (Servie) reste au Serveur / Room Service.
+    kitchen_allowed_status = {PosOrder.Status.PREPARING, PosOrder.Status.READY}
+    if status not in kitchen_allowed_status:
+        return JsonResponse({'error': "La Cuisine ne peut faire evoluer une commande que vers 'En preparation' ou 'Prete'."}, status=400)
+    order.status = status
+    if not order.kitchen_printed_at:
+        order.kitchen_printed_at = timezone.now()
+    order.save(update_fields=['status', 'kitchen_printed_at'])
+    return JsonResponse({'order': _pos_order_payload(order)})
+
+
+@csrf_exempt
 @require_http_methods(['GET', 'POST', 'PATCH'])
 def pos_table_collection(request):
     current_staff = _current_staff(request)
@@ -3031,6 +3139,11 @@ def maintenance_ticket_collection(request):
 
     data = _payload(request)
     if request.method == 'PATCH':
+        # La Gouvernante peut signaler un incident (POST) mais seule l'equipe
+        # Maintenance ou la Direction peut faire evoluer / cloturer un ticket :
+        # signaler et resoudre restent deux responsabilites distinctes.
+        if current_staff.role not in {StaffMember.Role.MAINTENANCE, StaffMember.Role.MANAGER}:
+            return JsonResponse({'error': "Seule l'equipe Maintenance ou la Direction peut mettre a jour un incident."}, status=403)
         try:
             ticket = current_staff.establishment.maintenance_tickets.get(id=data.get('ticket_id'))
         except (MaintenanceTicket.DoesNotExist, ValueError, TypeError):
@@ -3088,6 +3201,56 @@ def maintenance_ticket_collection(request):
         Notification.Priority.URGENT if priority == MaintenanceTicket.Priority.URGENT else Notification.Priority.HIGH if priority == MaintenanceTicket.Priority.HIGH else Notification.Priority.NORMAL,
     )
     return JsonResponse({'ticket': _maintenance_ticket_payload(ticket)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'PATCH'])
+def guest_request_collection(request):
+    """Demandes clients non-marchandes (serviettes, nettoyage, intervention,
+    appel reception) cote staff. Chaque role ne voit que les demandes qui
+    relevent de son module (routage automatique via GUEST_REQUEST_MODULE) ;
+    le Manager/Directeur voit l'ensemble."""
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+
+    allowed_modules = set(ROLE_MODULES.get(current_staff.role, []))
+    visible_types = [
+        request_type for request_type, module in GUEST_REQUEST_MODULE.items()
+        if module in allowed_modules
+    ]
+    if not visible_types:
+        return JsonResponse({'error': 'Acces reserve aux services concernes par les demandes clients.'}, status=403)
+
+    establishment = current_staff.establishment
+    if request.method == 'GET':
+        requests_qs = establishment.guest_requests.filter(
+            request_type__in=visible_types,
+        ).select_related('room', 'reservation', 'reservation__guest')[:100]
+        return JsonResponse({'requests': [_guest_request_payload(item) for item in requests_qs]})
+
+    data = _payload(request)
+    try:
+        guest_request = establishment.guest_requests.get(id=data.get('request_id'), request_type__in=visible_types)
+    except (GuestRequest.DoesNotExist, ValueError, TypeError):
+        return JsonResponse({'error': 'Demande introuvable ou hors de votre perimetre.'}, status=404)
+    status = data.get('status') or guest_request.status
+    if status not in GuestRequest.Status.values:
+        return JsonResponse({'error': 'Statut invalide.'}, status=400)
+    guest_request.status = status
+    guest_request.handled_by = request.user
+    guest_request.resolved_at = timezone.now() if status in {GuestRequest.Status.DONE, GuestRequest.Status.CANCELLED} else None
+    guest_request.save(update_fields=['status', 'handled_by', 'resolved_at'])
+    _write_audit(
+        establishment,
+        request.user,
+        AuditLog.Action.UPDATE,
+        'GuestRequest',
+        f'Demande {guest_request.get_request_type_display()} -> {guest_request.get_status_display()}',
+        guest_request.id,
+        request=request,
+    )
+    return JsonResponse({'request': _guest_request_payload(guest_request)})
 
 
 @csrf_exempt
@@ -3569,3 +3732,209 @@ def public_establishment_site(request, slug):
             ],
         }
     )
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def public_room_service(request, slug, room_number, code):
+    """Espace client en chambre : consulter le menu Restaurant/Bar/Blanchisserie
+    et passer commande sans compte staff, a partir du numero de chambre et du
+    code d'acces remis a la reception au moment du check-in.
+    """
+    establishment = get_object_or_404(Establishment, slug=slug)
+    access_code = (code or '').strip().upper()
+
+    try:
+        reservation = establishment.reservations.select_related('room', 'guest').get(
+            room__number=room_number,
+            guest_access_code=access_code,
+            status=Reservation.ReservationStatus.CHECKED_IN,
+        )
+    except Reservation.DoesNotExist:
+        return JsonResponse(
+            {'error': "Acces invalide ou sejour termine. Verifiez le numero de chambre et le code remis a la reception."},
+            status=404,
+        )
+
+    service_zones = [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
+    products = establishment.stock_products.filter(zone__in=service_zones, is_available=True, quantity__gt=0)
+
+    if request.method == 'GET':
+        orders = reservation.pos_orders.filter(placed_by_guest=True).prefetch_related('items', 'items__product').order_by('-created_at')[:20]
+        return JsonResponse({
+            'hotel': {'name': establishment.name, 'slug': establishment.slug},
+            'room': {'number': reservation.room.number},
+            'guest_name': reservation.guest.full_name,
+            'currency': establishment.default_currency,
+            'products': [_stock_product_payload(product) for product in products],
+            'orders': [_pos_order_payload(order) for order in orders],
+        })
+
+    data = _payload(request)
+    items_data = data.get('items') or []
+    note = (data.get('note') or '').strip()
+    if not isinstance(items_data, list) or not items_data:
+        return JsonResponse({'error': 'Votre panier est vide.'}, status=400)
+    if len(items_data) > 40:
+        return JsonResponse({'error': 'Trop de lignes dans la commande.'}, status=400)
+
+    by_zone = {}
+    for item_data in items_data:
+        try:
+            product = products.get(id=item_data.get('product_id'))
+        except (StockProduct.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Un produit du panier n est plus disponible.'}, status=409)
+        quantity = _money(item_data.get('quantity'))
+        if quantity <= 0:
+            return JsonResponse({'error': 'Quantite invalide.'}, status=400)
+        if product.quantity < quantity:
+            return JsonResponse({'error': f'{product.name} : stock insuffisant.'}, status=409)
+        by_zone.setdefault(product.zone, []).append({
+            'product': product,
+            'quantity': quantity,
+            'options': (item_data.get('options') or '').strip()[:180],
+        })
+
+    created_order_ids = []
+    with transaction.atomic():
+        for zone, zone_items in by_zone.items():
+            total = Decimal('0')
+            order = PosOrder.objects.create(
+                establishment=establishment,
+                order_number=_pos_order_number(establishment),
+                service=zone,
+                customer_type=PosOrder.CustomerType.ROOM,
+                payment_method=PosOrder.PaymentMethod.ROOM_CHARGE,
+                status=PosOrder.Status.RECEIVED,
+                reservation=reservation,
+                room=reservation.room,
+                total_amount=0,
+                currency=establishment.default_currency,
+                note=note[:240],
+                placed_by_guest=True,
+            )
+            description_parts = []
+            for entry in zone_items:
+                product = entry['product']
+                line_total = _money(entry['quantity'] * product.unit_cost)
+                total += line_total
+                description_parts.append(f"{product.name} x{entry['quantity']}")
+                PosOrderItem.objects.create(
+                    order=order,
+                    product=product,
+                    product_name=product.name,
+                    service=zone,
+                    quantity=entry['quantity'],
+                    unit_price=product.unit_cost,
+                    options=entry['options'],
+                    line_total=line_total,
+                )
+                product.quantity -= entry['quantity']
+                if product.quantity <= 0:
+                    product.is_available = False
+                    product.save(update_fields=['quantity', 'is_available'])
+                else:
+                    product.save(update_fields=['quantity'])
+                StockMovement.objects.create(
+                    product=product,
+                    movement_type=StockMovement.MovementType.OUT,
+                    quantity=entry['quantity'],
+                    note=f'Commande chambre {reservation.room.number} - {order.order_number}',
+                )
+            order.total_amount = _money(total)
+            order.save(update_fields=['total_amount'])
+            description = ', '.join(description_parts)
+            FolioCharge.objects.create(
+                reservation=reservation,
+                service=zone,
+                description=f'{order.order_number} (chambre) - {description}'[:180],
+                amount=order.total_amount,
+                currency=order.currency,
+            )
+            _notify(
+                establishment,
+                title=f'Commande en ligne - Chambre {reservation.room.number}',
+                message=f'{order.get_service_display()} : {description}'[:280],
+                notification_type=Notification.NotificationType.RESERVATION,
+                priority=Notification.Priority.HIGH,
+            )
+            _write_audit(
+                establishment,
+                None,
+                AuditLog.Action.CREATE,
+                'PosOrder',
+                f'Commande client en chambre {reservation.room.number}: {order.order_number}',
+                order.id,
+                request=request,
+            )
+            created_order_ids.append(order.id)
+
+    orders = PosOrder.objects.filter(id__in=created_order_ids).prefetch_related('items', 'items__product')
+    return JsonResponse({'orders': [_pos_order_payload(order) for order in orders]}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def public_guest_request(request, slug, room_number, code):
+    """Espace client en chambre : demandes de service hors commande (serviettes,
+    nettoyage, intervention technique, appel reception). Routee automatiquement
+    vers le bon module (Housekeeping / Maintenance / Reception) via
+    GUEST_REQUEST_MODULE, sans jamais generer de charge facturable.
+    """
+    establishment = get_object_or_404(Establishment, slug=slug)
+    access_code = (code or '').strip().upper()
+
+    try:
+        reservation = establishment.reservations.select_related('room', 'guest').get(
+            room__number=room_number,
+            guest_access_code=access_code,
+            status=Reservation.ReservationStatus.CHECKED_IN,
+        )
+    except Reservation.DoesNotExist:
+        return JsonResponse(
+            {'error': "Acces invalide ou sejour termine. Verifiez le numero de chambre et le code remis a la reception."},
+            status=404,
+        )
+
+    if request.method == 'GET':
+        requests_qs = reservation.guest_requests.order_by('-created_at')[:20]
+        return JsonResponse({'requests': [_guest_request_payload(item) for item in requests_qs]})
+
+    data = _payload(request)
+    request_type = data.get('request_type') or GuestRequest.RequestType.OTHER
+    if request_type not in GuestRequest.RequestType.values:
+        return JsonResponse({'error': 'Type de demande invalide.'}, status=400)
+    message = (data.get('message') or '').strip()[:280]
+
+    guest_request = GuestRequest.objects.create(
+        establishment=establishment,
+        reservation=reservation,
+        room=reservation.room,
+        request_type=request_type,
+        message=message,
+    )
+
+    if request_type in {GuestRequest.RequestType.TOWELS, GuestRequest.RequestType.CLEANING}:
+        notification_type = Notification.NotificationType.HOUSEKEEPING
+    elif request_type == GuestRequest.RequestType.MAINTENANCE:
+        notification_type = Notification.NotificationType.MAINTENANCE
+    else:
+        notification_type = Notification.NotificationType.SYSTEM
+
+    _notify(
+        establishment,
+        title=f'Demande client - Chambre {reservation.room.number}',
+        message=f'{guest_request.get_request_type_display()}{f" : {message}" if message else ""}',
+        notification_type=notification_type,
+        priority=Notification.Priority.HIGH if request_type == GuestRequest.RequestType.MAINTENANCE else Notification.Priority.NORMAL,
+    )
+    _write_audit(
+        establishment,
+        None,
+        AuditLog.Action.CREATE,
+        'GuestRequest',
+        f'Demande client chambre {reservation.room.number}: {guest_request.get_request_type_display()}',
+        guest_request.id,
+        request=request,
+    )
+    return JsonResponse({'request': _guest_request_payload(guest_request)}, status=201)
