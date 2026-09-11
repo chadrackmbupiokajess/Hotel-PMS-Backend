@@ -33,6 +33,7 @@ urlpatterns = [
     path('api/housekeeping/photos/', views.housekeeping_photo_collection, name='housekeeping_photo_collection'),
     path('api/housekeeping/reports/', views.housekeeping_report_collection, name='housekeeping_report_collection'),
     path('api/housekeeping/offline-sync/', views.housekeeping_offline_sync_collection, name='housekeeping_offline_sync_collection'),
+    path('api/housekeeping/closures/', views.housekeeping_closure_collection, name='housekeeping_closure_collection'),
     path('api/reservations/', views.reservation_collection, name='reservation_collection'),
     path('api/reservations/groups/', views.group_reservation_collection, name='group_reservation_collection'),
     path('api/reservations/waiting-list/', views.waiting_list_collection, name='waiting_list_collection'),

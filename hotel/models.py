@@ -690,6 +690,11 @@ class GuestRequest(models.Model):
     message = models.CharField(max_length=280, blank=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.NEW)
     handled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    # Membre du personnel a qui cette demande est confiee (ex: la Gouvernante de
+    # l'affectation de la chambre, ou tiree au sort parmi les gouvernantes actives
+    # si la chambre n'a pas encore d'affectation) : chaque agent ne voit que ce qui
+    # lui appartient, seul le Manager voit tout.
+    assigned_to = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='guest_requests_assigned')
     created_at = models.DateTimeField(auto_now_add=True)
     resolved_at = models.DateTimeField(null=True, blank=True)
 
@@ -1024,6 +1029,28 @@ class ReceptionHandover(models.Model):
 
     def __str__(self):
         return f'{self.establishment.name} - {self.shift_label}'
+
+
+class HousekeepingClosure(models.Model):
+    """Cloture journaliere d'une Gouvernante : bilan strictement personnel
+    (chambres et demandes clients qu'elle a elle-meme traitees depuis sa
+    derniere cloture) genere depuis le menu dedie "Cloture", puis imprimable.
+    Chaque Gouvernante ne voit que ses propres clotures ; seul le Manager
+    peut consulter celles de toute l'equipe.
+    """
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='housekeeping_closures')
+    staff = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='housekeeping_closures')
+    rooms_done = models.PositiveIntegerField(default=0)
+    requests_done = models.PositiveIntegerField(default=0)
+    notes = models.CharField(max_length=240, blank=True)
+    period_start = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.staff} - {self.created_at:%Y-%m-%d}'
 
 
 class ReceptionCashStation(models.Model):

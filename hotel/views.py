@@ -1,5 +1,6 @@
 import json
 import hashlib
+import random
 import re
 import secrets
 import string
@@ -29,6 +30,7 @@ from .models import (
     HousekeepingLog,
     HousekeepingChecklist,
     HousekeepingChecklistTemplate,
+    HousekeepingClosure,
     HousekeepingFieldReport,
     HousekeepingOfflineSync,
     HousekeepingPhoto,
@@ -68,6 +70,8 @@ ROLE_MODULES = {
         'POS',
         'Cuisine',
         'Housekeeping',
+        'Demande',
+        'Checklist',
         'Maintenance',
         'Clients',
         'Stocks',
@@ -75,26 +79,33 @@ ROLE_MODULES = {
         'Rapports',
         'Parametres',
         'Administration',
+        'ClotureHousekeeping',
     ],
     StaffMember.Role.RECEPTIONIST: ['Reception', 'Reservations', 'Clients', 'Housekeeping'],
     StaffMember.Role.SERVER: ['POS', 'Clients'],
-    StaffMember.Role.HOUSEKEEPING: ['Housekeeping', 'Maintenance'],
+    StaffMember.Role.HOUSEKEEPING: ['Housekeeping', 'Demande', 'Checklist', 'Maintenance', 'ClotureHousekeeping'],
     StaffMember.Role.ACCOUNTANT: ['Finance', 'Rapports', 'Stocks'],
     StaffMember.Role.KITCHEN: ['Cuisine'],
     StaffMember.Role.MAINTENANCE: ['Maintenance'],
 }
 
 # Cle = type de GuestRequest (demande client hors commande facturable), valeur =
-# module RBAC habilite a la traiter. Sert au routage automatique cote staff :
+# role(s) RBAC habilite(s) a la traiter. Sert au routage automatique cote staff :
 # une Gouvernante ne voit que serviettes/nettoyage, la Maintenance ne voit que
 # les interventions techniques, la Reception recoit les appels et demandes
-# diverses. Le Manager/Directeur voit tout via son acces a tous les modules.
-GUEST_REQUEST_MODULE = {
-    GuestRequest.RequestType.TOWELS: 'Housekeeping',
-    GuestRequest.RequestType.CLEANING: 'Housekeeping',
-    GuestRequest.RequestType.MAINTENANCE: 'Maintenance',
-    GuestRequest.RequestType.RECEPTION: 'Reception',
-    GuestRequest.RequestType.OTHER: 'Reception',
+# diverses. Le Manager/Directeur voit tout, quel que soit son role.
+#
+# Volontairement base sur le role du membre du personnel plutot que sur
+# ROLE_MODULES (acces aux modules) : un Receptionniste a acces en lecture au
+# module Housekeeping pour voir l'etat des chambres, mais ne doit pas pour
+# autant recevoir les demandes clients (serviettes/nettoyage) qui appartiennent
+# a la Gouvernante - chacun ne voit que ce qui lui appartient.
+GUEST_REQUEST_ROLES = {
+    GuestRequest.RequestType.TOWELS: {StaffMember.Role.HOUSEKEEPING},
+    GuestRequest.RequestType.CLEANING: {StaffMember.Role.HOUSEKEEPING},
+    GuestRequest.RequestType.MAINTENANCE: {StaffMember.Role.MAINTENANCE},
+    GuestRequest.RequestType.RECEPTION: {StaffMember.Role.RECEPTIONIST},
+    GuestRequest.RequestType.OTHER: {StaffMember.Role.RECEPTIONIST},
 }
 
 
@@ -336,6 +347,21 @@ def _handover_payload(handover):
     }
 
 
+def _closure_payload(closure):
+    return {
+        'id': closure.id,
+        'staff': {
+            'id': closure.staff.id,
+            'name': closure.staff.user.get_full_name() or closure.staff.user.email,
+        } if closure.staff_id else None,
+        'rooms_done': closure.rooms_done,
+        'requests_done': closure.requests_done,
+        'notes': closure.notes,
+        'period_start': closure.period_start.isoformat() if closure.period_start else None,
+        'created_at': closure.created_at.isoformat(),
+    }
+
+
 def _cash_station_payload(station):
     return {
         'id': station.id,
@@ -414,6 +440,7 @@ def _guest_request_payload(guest_request):
         } if guest_request.room else None,
         'guest_name': guest_request.reservation.guest.full_name if guest_request.reservation_id else '',
         'handled_by': (guest_request.handled_by.get_full_name() or guest_request.handled_by.username) if guest_request.handled_by_id else '',
+        'assigned_to': (guest_request.assigned_to.user.get_full_name() or guest_request.assigned_to.user.username) if guest_request.assigned_to_id else '',
         'created_at': guest_request.created_at.isoformat(),
         'resolved_at': guest_request.resolved_at.isoformat() if guest_request.resolved_at else None,
     }
@@ -507,6 +534,130 @@ def _assignment_payload(assignment):
         'final_validation_note': assignment.final_validation_note,
         'created_at': assignment.created_at.isoformat(),
     }
+
+
+# Ordre de priorite reel des affectations (l'ordre alphabetique des cles ne convient pas :
+# 'high' < 'low' < 'normal' < 'urgent' alphabetiquement, alors que l'ordre metier est
+# urgent > high > normal > low). Utilise pour choisir quelle affectation en attente honorer
+# en premier des qu'une gouvernante se libere.
+_ASSIGNMENT_PRIORITY_RANK = {
+    RoomAssignment.Priority.URGENT: 0,
+    RoomAssignment.Priority.HIGH: 1,
+    RoomAssignment.Priority.NORMAL: 2,
+    RoomAssignment.Priority.LOW: 3,
+}
+
+
+def _busy_housekeeping_assignments(establishment):
+    """Affectations actuellement en cours de nettoyage (statut in_progress, avec une
+    gouvernante assignee). Sert a la fois a determiner qui est libre et a informer la
+    Direction de qui nettoie quoi quand tout le monde est occupe.
+    """
+    return (
+        establishment.room_assignments
+        .filter(status=RoomAssignment.Status.IN_PROGRESS, assigned_to__isnull=False)
+        .select_related('room', 'assigned_to', 'assigned_to__user')
+    )
+
+
+def _notify_managers_all_housekeepers_busy(establishment, assignment):
+    """Toutes les gouvernantes sont occupees : impossible d'affecter automatiquement la
+    chambre. On avertit la Direction (et non tout le monde) en listant qui nettoie quelle
+    chambre en ce moment, pour qu'elle puisse arbitrer si besoin. L'affectation elle-meme
+    reste en attente (assigned_to=None) et sera reprise automatiquement des qu'une
+    gouvernante termine et fait valider l'inspection (voir room_housekeeping_status).
+    """
+    busy_assignments = _busy_housekeeping_assignments(establishment)
+    busy_summary = ', '.join(
+        f"{busy.assigned_to.user.get_full_name() or busy.assigned_to.user.username} (ch. {busy.room.number})"
+        for busy in busy_assignments
+    ) or 'aucune gouvernante active pour le moment'
+    managers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.MANAGER, is_active=True)
+    for manager in managers:
+        _notify(
+            establishment,
+            'Toutes les gouvernantes sont occupees',
+            f'Chambre {assignment.room.number} en attente de nettoyage : {busy_summary}.',
+            Notification.NotificationType.HOUSEKEEPING,
+            Notification.Priority.HIGH,
+            manager.user,
+        )
+
+
+def _notify_managers_room_assigned(establishment, assignment, housekeeper):
+    """Une chambre vient d'etre affectee (automatiquement ou par reprise directe) a une
+    gouvernante precise : la Direction en est aussi informee, avec le nom de la gouvernante
+    et la chambre concernee, en plus de la notification envoyee a la gouvernante elle-meme.
+    """
+    housekeeper_name = housekeeper.user.get_full_name() or housekeeper.user.username
+    managers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.MANAGER, is_active=True)
+    for manager in managers:
+        _notify(
+            establishment,
+            f'Chambre {assignment.room.number} assignee',
+            f'{housekeeper_name} va nettoyer la chambre {assignment.room.number}.',
+            Notification.NotificationType.HOUSEKEEPING,
+            Notification.Priority.NORMAL,
+            manager.user,
+        )
+
+
+def _try_assign_free_housekeeper(establishment, assignment):
+    """Tente d'affecter une affectation encore libre (assigned_to=None) a une gouvernante
+    disponible. Une gouvernante est consideree occupee si elle a deja une affectation avec
+    le statut in_progress (= sa chambre est en cours de nettoyage). Si personne n'est libre,
+    l'affectation reste en attente et la Direction est avertie. Retourne la gouvernante
+    choisie (StaffMember) ou None.
+    """
+    if assignment.assigned_to_id is not None:
+        return None
+    busy_staff_ids = set(
+        establishment.room_assignments
+        .filter(status=RoomAssignment.Status.IN_PROGRESS, assigned_to__isnull=False)
+        .values_list('assigned_to_id', flat=True)
+    )
+    free_team = list(
+        establishment.staff_members
+        .select_related('user')
+        .filter(role=StaffMember.Role.HOUSEKEEPING, is_active=True)
+        .exclude(id__in=busy_staff_ids)
+    )
+    if not free_team:
+        _notify_managers_all_housekeepers_busy(establishment, assignment)
+        return None
+    chosen = random.choice(free_team)
+    assignment.assigned_to = chosen
+    assignment.save(update_fields=['assigned_to'])
+    _notify(
+        establishment,
+        f'Chambre {assignment.room.number} a nettoyer',
+        assignment.note or 'Nouvelle chambre a nettoyer.',
+        Notification.NotificationType.HOUSEKEEPING,
+        Notification.Priority.HIGH if assignment.priority in [RoomAssignment.Priority.HIGH, RoomAssignment.Priority.URGENT] else Notification.Priority.NORMAL,
+        chosen.user,
+    )
+    _notify_managers_room_assigned(establishment, assignment, chosen)
+    return chosen
+
+
+def _auto_assign_checkout_cleaning(establishment, room, actor_user):
+    """Cree (ou reutilise) l'affectation de nettoyage d'une chambre qui vient de se liberer
+    au check-out, et tente aussitot de l'affecter automatiquement a une gouvernante libre.
+    """
+    existing = room.assignments.exclude(status__in=[RoomAssignment.Status.DONE, RoomAssignment.Status.CANCELED]).first()
+    if existing:
+        assignment = existing
+    else:
+        priority = RoomAssignment.Priority.HIGH if _room_has_arrival_today(room) else RoomAssignment.Priority.NORMAL
+        assignment = RoomAssignment.objects.create(
+            establishment=establishment,
+            room=room,
+            priority=priority,
+            note='Chambre liberee suite au check-out.',
+            created_by=actor_user,
+        )
+    _try_assign_free_housekeeper(establishment, assignment)
+    return assignment
 
 
 def _checklist_payload(checklist):
@@ -1287,9 +1438,27 @@ def room_housekeeping_status(request, room_id):
     manual_status = (data.get('manual_status') or '').strip()
     note = (data.get('note') or '').strip()
 
+    # Affectation ouverte de cette chambre (creee automatiquement au check-out, ou
+    # manuellement par la Direction). Recuperee avant l'action pour pouvoir verifier qui a
+    # le droit de demarrer le nettoyage : une gouvernante ne doit pouvoir prendre que ses
+    # propres chambres (ou une chambre encore en attente d'affectation), sinon le calcul de
+    # qui est "libre"/"occupee" (voir _try_assign_free_housekeeper) ne refleterait plus la
+    # realite. Le Manager/Direction garde la main sur toutes les chambres.
+    assignment = room.assignments.select_related('assigned_to', 'assigned_to__user').exclude(
+        status__in=[RoomAssignment.Status.DONE, RoomAssignment.Status.CANCELED]
+    ).first()
+
     if action == 'start_cleaning':
         if room.status == Room.RoomStatus.OCCUPIED:
             return JsonResponse({'error': 'Impossible de nettoyer une chambre occupee.'}, status=409)
+        if (
+            assignment
+            and assignment.assigned_to_id
+            and assignment.assigned_to_id != current_staff.id
+            and current_staff.role != StaffMember.Role.MANAGER
+        ):
+            assignee_name = assignment.assigned_to.user.get_full_name() or assignment.assigned_to.user.username
+            return JsonResponse({'error': f'Cette chambre est deja assignee a {assignee_name}.'}, status=403)
         room.status = Room.RoomStatus.CLEANING
         room.housekeeping_status = Room.HousekeepingStatus.IN_PROGRESS
     elif action == 'mark_clean':
@@ -1311,16 +1480,54 @@ def room_housekeeping_status(request, room_id):
         return JsonResponse({'error': 'Action housekeeping invalide.'}, status=400)
 
     room.save(update_fields=['status', 'housekeeping_status'])
-    assignment = room.assignments.exclude(status__in=[RoomAssignment.Status.DONE, RoomAssignment.Status.CANCELED]).first()
-    if assignment:
-        if action == 'start_cleaning':
-            assignment.status = RoomAssignment.Status.IN_PROGRESS
-            assignment.started_at = assignment.started_at or timezone.now()
-            assignment.save(update_fields=['status', 'started_at'])
-        elif action == 'inspect':
-            assignment.status = RoomAssignment.Status.DONE
-            assignment.completed_at = timezone.now()
-            assignment.save(update_fields=['status', 'completed_at'])
+    next_assignment = None
+    if action == 'start_cleaning':
+        if assignment is None:
+            # Nettoyage demarre en dehors du flux de check-out (ex: chambre marquee sale
+            # manuellement) : on cree une affectation a la volee, deja assignee a la personne
+            # qui demarre, pour que le suivi "gouvernante occupee/libre" reste coherent.
+            assignment = RoomAssignment.objects.create(
+                establishment=current_staff.establishment,
+                room=room,
+                assigned_to=current_staff,
+                note=note or 'Nettoyage demarre.',
+                created_by=request.user,
+            )
+        elif assignment.assigned_to_id is None:
+            # Affectation restee en attente (toutes les gouvernantes etaient occupees) :
+            # la personne qui demarre le nettoyage la reclame.
+            assignment.assigned_to = current_staff
+        assignment.status = RoomAssignment.Status.IN_PROGRESS
+        assignment.started_at = assignment.started_at or timezone.now()
+        assignment.save(update_fields=['status', 'started_at', 'assigned_to'])
+    elif action == 'inspect' and assignment:
+        assignment.status = RoomAssignment.Status.DONE
+        assignment.completed_at = timezone.now()
+        assignment.save(update_fields=['status', 'completed_at'])
+        # La gouvernante qui vient de terminer et de faire valider l'inspection est
+        # maintenant libre : si une chambre attendait une affectation (toutes etaient
+        # occupees au moment du check-out), on la lui donne directement plutot que
+        # d'attendre un nouveau tirage aleatoire.
+        pending = list(
+            current_staff.establishment.room_assignments
+            .filter(status=RoomAssignment.Status.TODO, assigned_to__isnull=True)
+            .exclude(id=assignment.id)
+            .select_related('room')
+        )
+        if pending:
+            pending.sort(key=lambda item: (_ASSIGNMENT_PRIORITY_RANK.get(item.priority, 9), item.created_at))
+            next_assignment = pending[0]
+            next_assignment.assigned_to = current_staff
+            next_assignment.save(update_fields=['assigned_to'])
+            _notify(
+                current_staff.establishment,
+                f'Chambre {next_assignment.room.number} a nettoyer',
+                next_assignment.note or 'Chambre a nettoyer (affectation restee en attente).',
+                Notification.NotificationType.HOUSEKEEPING,
+                Notification.Priority.HIGH if next_assignment.priority in [RoomAssignment.Priority.HIGH, RoomAssignment.Priority.URGENT] else Notification.Priority.NORMAL,
+                current_staff.user,
+            )
+            _notify_managers_room_assigned(current_staff.establishment, next_assignment, current_staff)
     log = HousekeepingLog.objects.create(
         establishment=current_staff.establishment,
         room=room,
@@ -1353,6 +1560,7 @@ def room_housekeeping_status(request, room_id):
                 'housekeeping_status': room.housekeeping_status,
             },
             'assignment': _assignment_payload(assignment) if assignment else None,
+            'next_assignment': _assignment_payload(next_assignment) if next_assignment else None,
             'log': _housekeeping_log_payload(log),
             'logs': [_housekeeping_log_payload(entry) for entry in room.housekeeping_logs.select_related('room', 'created_by')[:8]],
             'room_stats': _room_stats(current_staff.establishment),
@@ -2058,6 +2266,10 @@ def reservation_status(request, reservation_id):
         reservation.room.save(update_fields=['status', 'housekeeping_status'])
         reservation.save(update_fields=['status'])
         reservation.key_cards.filter(status=KeyCard.CardStatus.ACTIVE).update(status=KeyCard.CardStatus.DISABLED)
+        # Affectation automatique du nettoyage a une gouvernante libre (voir
+        # _auto_assign_checkout_cleaning) : si toutes sont occupees, la chambre reste en
+        # attente et la Direction est prevenue.
+        _auto_assign_checkout_cleaning(current_staff.establishment, reservation.room, request.user)
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
     if action == 'no_show':
@@ -2106,6 +2318,7 @@ def reservation_status(request, reservation_id):
         reservation.save(update_fields=['actual_departure_date', 'departure_date', 'status'])
         reservation.key_cards.filter(status=KeyCard.CardStatus.ACTIVE).update(status=KeyCard.CardStatus.DISABLED)
         _write_audit(current_staff.establishment, request.user, AuditLog.Action.CHECK_OUT, 'Reservation', f'Depart anticipe le {actual_departure.isoformat()}: {reservation.guest.full_name}', reservation.id, request=request)
+        _auto_assign_checkout_cleaning(current_staff.establishment, reservation.room, request.user)
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
     return JsonResponse({'error': 'Action reservation invalide.'}, status=400)
@@ -2339,6 +2552,101 @@ def reception_handover_collection(request):
     handover = ReceptionHandover.objects.create(establishment=establishment, shift_label=shift_label, notes=notes, open_alerts=(data.get('open_alerts') or '').strip(), created_by=request.user)
     _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'ReceptionHandover', f'Passation reception: {handover.shift_label}', handover.id, request=request)
     return JsonResponse({'handover': _handover_payload(handover)}, status=201)
+
+
+# Cloture (rapport journalier) de la Gouvernante : strictement personnelle, a
+# l'initiative de l'agent de housekeeping lui-meme. Contrairement a la passation
+# reception (partagee entre toute l'equipe), chaque Gouvernante ne voit ici que
+# ses propres clotures ; seul le Manager peut consulter celles de toute
+# l'equipe (lecture seule, il ne cloture pas a la place d'un agent).
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def housekeeping_closure_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'ClotureHousekeeping' not in ROLE_MODULES.get(current_staff.role, []):
+        return JsonResponse({'error': 'Acces reserve a la Gouvernante ou a la Direction.'}, status=403)
+
+    establishment = current_staff.establishment
+    is_manager = current_staff.role == StaffMember.Role.MANAGER
+
+    if request.method == 'GET':
+        closures_qs = establishment.housekeeping_closures.select_related('staff', 'staff__user')
+        if not is_manager:
+            closures_qs = closures_qs.filter(staff=current_staff)
+        closures = list(closures_qs[:30])
+        response_data = {'closures': [_closure_payload(closure) for closure in closures]}
+        if not is_manager:
+            last_closure = closures[0] if closures else None
+            period_start = last_closure.created_at if last_closure else None
+            rooms_qs = RoomAssignment.objects.filter(
+                establishment=establishment,
+                assigned_to=current_staff,
+                status=RoomAssignment.Status.DONE,
+                completed_at__isnull=False,
+            )
+            requests_qs = GuestRequest.objects.filter(
+                establishment=establishment,
+                assigned_to=current_staff,
+                status=GuestRequest.Status.DONE,
+                resolved_at__isnull=False,
+            )
+            if period_start:
+                rooms_qs = rooms_qs.filter(completed_at__gte=period_start)
+                requests_qs = requests_qs.filter(resolved_at__gte=period_start)
+            rooms_qs = rooms_qs.select_related('room').order_by('-completed_at')[:100]
+            requests_qs = requests_qs.select_related('room').order_by('-resolved_at')[:100]
+            response_data['today_summary'] = {
+                'period_start': period_start.isoformat() if period_start else None,
+                'rooms_done': rooms_qs.count(),
+                'requests_done': requests_qs.count(),
+                'room_details': [
+                    {'room': item.room.number, 'completed_at': item.completed_at.isoformat()}
+                    for item in rooms_qs
+                ],
+                'request_details': [
+                    {
+                        'room': item.room.number if item.room_id else '-',
+                        'type': item.get_request_type_display(),
+                        'resolved_at': item.resolved_at.isoformat(),
+                    }
+                    for item in requests_qs
+                ],
+            }
+        return JsonResponse(response_data)
+
+    if current_staff.role != StaffMember.Role.HOUSEKEEPING:
+        return JsonResponse({'error': 'Seule la Gouvernante peut cloturer son propre service.'}, status=403)
+
+    data = _payload(request)
+    last_closure = establishment.housekeeping_closures.filter(staff=current_staff).order_by('-created_at').first()
+    period_start = last_closure.created_at if last_closure else None
+    rooms_qs = RoomAssignment.objects.filter(
+        establishment=establishment,
+        assigned_to=current_staff,
+        status=RoomAssignment.Status.DONE,
+        completed_at__isnull=False,
+    )
+    requests_qs = GuestRequest.objects.filter(
+        establishment=establishment,
+        assigned_to=current_staff,
+        status=GuestRequest.Status.DONE,
+        resolved_at__isnull=False,
+    )
+    if period_start:
+        rooms_qs = rooms_qs.filter(completed_at__gte=period_start)
+        requests_qs = requests_qs.filter(resolved_at__gte=period_start)
+    closure = HousekeepingClosure.objects.create(
+        establishment=establishment,
+        staff=current_staff,
+        rooms_done=rooms_qs.count(),
+        requests_done=requests_qs.count(),
+        notes=(data.get('notes') or '').strip(),
+        period_start=period_start,
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.HOUSEKEEPING, 'HousekeepingClosure', f'Cloture gouvernante: {current_staff.user.get_full_name() or current_staff.user.email}', closure.id, request=request)
+    return JsonResponse({'closure': _closure_payload(closure)}, status=201)
 
 
 @csrf_exempt
@@ -3246,31 +3554,45 @@ def maintenance_ticket_collection(request):
 @require_http_methods(['GET', 'PATCH'])
 def guest_request_collection(request):
     """Demandes clients non-marchandes (serviettes, nettoyage, intervention,
-    appel reception) cote staff. Chaque role ne voit que les demandes qui
-    relevent de son module (routage automatique via GUEST_REQUEST_MODULE) ;
-    le Manager/Directeur voit l'ensemble."""
+    appel reception) cote staff. Chaque role ne voit que les demandes qui lui
+    appartiennent (routage automatique via GUEST_REQUEST_ROLES) ; une Gouvernante
+    ne voit en plus que les demandes qui lui sont personnellement assignees
+    (voir public_guest_request) ; le Manager/Directeur voit l'ensemble, sans
+    aucune restriction."""
     current_staff = _current_staff(request)
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
 
-    allowed_modules = set(ROLE_MODULES.get(current_staff.role, []))
-    visible_types = [
-        request_type for request_type, module in GUEST_REQUEST_MODULE.items()
-        if module in allowed_modules
-    ]
+    is_manager = current_staff.role == StaffMember.Role.MANAGER
+    if is_manager:
+        visible_types = list(GuestRequest.RequestType.values)
+    else:
+        visible_types = [
+            request_type for request_type, roles in GUEST_REQUEST_ROLES.items()
+            if current_staff.role in roles
+        ]
     if not visible_types:
         return JsonResponse({'error': 'Acces reserve aux services concernes par les demandes clients.'}, status=403)
 
+    # Au-dela du type de demande, une Gouvernante ne doit voir que celles qui lui
+    # sont personnellement assignees (chacun voit ce qui lui appartient) ; seul le
+    # Manager echappe a cette restriction supplementaire.
+    scope_to_self = not is_manager and current_staff.role == StaffMember.Role.HOUSEKEEPING
+
     establishment = current_staff.establishment
     if request.method == 'GET':
-        requests_qs = establishment.guest_requests.filter(
-            request_type__in=visible_types,
-        ).select_related('room', 'reservation', 'reservation__guest')[:100]
+        requests_qs = establishment.guest_requests.filter(request_type__in=visible_types)
+        if scope_to_self:
+            requests_qs = requests_qs.filter(assigned_to=current_staff)
+        requests_qs = requests_qs.select_related('room', 'reservation', 'reservation__guest', 'assigned_to', 'assigned_to__user')[:100]
         return JsonResponse({'requests': [_guest_request_payload(item) for item in requests_qs]})
 
     data = _payload(request)
     try:
-        guest_request = establishment.guest_requests.get(id=data.get('request_id'), request_type__in=visible_types)
+        lookup = establishment.guest_requests.filter(id=data.get('request_id'), request_type__in=visible_types)
+        if scope_to_self:
+            lookup = lookup.filter(assigned_to=current_staff)
+        guest_request = lookup.get()
     except (GuestRequest.DoesNotExist, ValueError, TypeError):
         return JsonResponse({'error': 'Demande introuvable ou hors de votre perimetre.'}, status=404)
     status = data.get('status') or guest_request.status
@@ -3773,6 +4095,36 @@ def public_establishment_site(request, slug):
     )
 
 
+def _guest_access_error(establishment, room_number, access_code):
+    """Distingue un code d'acces chambre perime (sejour termine : check-out, no-show,
+    annulation) d'un code simplement invalide, pour afficher au client un message
+    approprie plutot qu'une erreur generique qui l'inciterait a reessayer pour rien.
+    Retourne un JsonResponse a renvoyer tel quel.
+    """
+    ended_stay = establishment.reservations.filter(
+        room__number=room_number,
+        guest_access_code=access_code,
+        status__in=[
+            Reservation.ReservationStatus.CHECKED_OUT,
+            Reservation.ReservationStatus.NO_SHOW,
+            Reservation.ReservationStatus.CANCELED,
+        ],
+    ).exists()
+    if ended_stay:
+        return JsonResponse(
+            {
+                'expired': True,
+                'hotel_name': establishment.name,
+                'error': f"Vous n'etes plus dans cette chambre. Merci d'avoir sejourne chez {establishment.name}.",
+            },
+            status=410,
+        )
+    return JsonResponse(
+        {'error': "Acces invalide. Verifiez le numero de chambre et le code remis a la reception."},
+        status=404,
+    )
+
+
 @csrf_exempt
 @require_http_methods(['GET', 'POST'])
 def public_room_service(request, slug, room_number, code):
@@ -3790,10 +4142,7 @@ def public_room_service(request, slug, room_number, code):
             status=Reservation.ReservationStatus.CHECKED_IN,
         )
     except Reservation.DoesNotExist:
-        return JsonResponse(
-            {'error': "Acces invalide ou sejour termine. Verifiez le numero de chambre et le code remis a la reception."},
-            status=404,
-        )
+        return _guest_access_error(establishment, room_number, access_code)
 
     service_zones = [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
     products = establishment.stock_products.filter(zone__in=service_zones, is_available=True, quantity__gt=0)
@@ -3917,8 +4266,11 @@ def public_room_service(request, slug, room_number, code):
 def public_guest_request(request, slug, room_number, code):
     """Espace client en chambre : demandes de service hors commande (serviettes,
     nettoyage, intervention technique, appel reception). Routee automatiquement
-    vers le bon module (Housekeeping / Maintenance / Reception) via
-    GUEST_REQUEST_MODULE, sans jamais generer de charge facturable.
+    vers le bon role (Housekeeping / Maintenance / Reception) via
+    GUEST_REQUEST_ROLES, sans jamais generer de charge facturable. Une demande
+    de serviettes/nettoyage est en plus confiee a une Gouvernante precise
+    (l'affectation en cours sur la chambre si elle existe, sinon une Gouvernante
+    active tiree au sort) pour que chacune ne voie que ce qui lui appartient.
     """
     establishment = get_object_or_404(Establishment, slug=slug)
     access_code = (code or '').strip().upper()
@@ -3930,10 +4282,7 @@ def public_guest_request(request, slug, room_number, code):
             status=Reservation.ReservationStatus.CHECKED_IN,
         )
     except Reservation.DoesNotExist:
-        return JsonResponse(
-            {'error': "Acces invalide ou sejour termine. Verifiez le numero de chambre et le code remis a la reception."},
-            status=404,
-        )
+        return _guest_access_error(establishment, room_number, access_code)
 
     if request.method == 'GET':
         requests_qs = reservation.guest_requests.order_by('-created_at')[:20]
@@ -3945,12 +4294,35 @@ def public_guest_request(request, slug, room_number, code):
         return JsonResponse({'error': 'Type de demande invalide.'}, status=400)
     message = (data.get('message') or '').strip()[:280]
 
+    # Serviettes/nettoyage : confie a la Gouvernante en charge de la chambre (son
+    # affectation en cours), et a defaut a une Gouvernante active tiree au sort
+    # parmi celles de l'etablissement, pour que la demande appartienne a une
+    # personne precise plutot qu'a tout le service.
+    assigned_to = None
+    if request_type in {GuestRequest.RequestType.TOWELS, GuestRequest.RequestType.CLEANING}:
+        current_assignment = RoomAssignment.objects.filter(
+            room=reservation.room,
+            status__in=[RoomAssignment.Status.TODO, RoomAssignment.Status.IN_PROGRESS],
+            assigned_to__isnull=False,
+        ).order_by('-created_at').first()
+        if current_assignment:
+            assigned_to = current_assignment.assigned_to
+        else:
+            housekeeping_staff = list(StaffMember.objects.filter(
+                establishment=establishment,
+                role=StaffMember.Role.HOUSEKEEPING,
+                is_active=True,
+            ))
+            if housekeeping_staff:
+                assigned_to = random.choice(housekeeping_staff)
+
     guest_request = GuestRequest.objects.create(
         establishment=establishment,
         reservation=reservation,
         room=reservation.room,
         request_type=request_type,
         message=message,
+        assigned_to=assigned_to,
     )
 
     if request_type in {GuestRequest.RequestType.TOWELS, GuestRequest.RequestType.CLEANING}:
@@ -3960,12 +4332,16 @@ def public_guest_request(request, slug, room_number, code):
     else:
         notification_type = Notification.NotificationType.SYSTEM
 
+    # Notification ciblee sur la personne assignee quand il y en a une (Gouvernante
+    # precise) plutot qu'une diffusion a tout l'etablissement, pour la meme raison :
+    # chacun ne doit voir que ce qui lui appartient.
     _notify(
         establishment,
         title=f'Demande client - Chambre {reservation.room.number}',
         message=f'{guest_request.get_request_type_display()}{f" : {message}" if message else ""}',
         notification_type=notification_type,
         priority=Notification.Priority.HIGH if request_type == GuestRequest.RequestType.MAINTENANCE else Notification.Priority.NORMAL,
+        recipient=assigned_to.user if assigned_to else None,
     )
     _write_audit(
         establishment,
