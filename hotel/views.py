@@ -209,6 +209,7 @@ def _folio_summary(reservation):
         'payment_total': float(payment_total),
         'refund_total': float(refund_total),
         'gross_total': float(gross_total),
+        'paid_total': float(paid_total),
         'balance': float(gross_total - paid_total),
     }
 
@@ -602,6 +603,46 @@ def _notify_managers_room_assigned(establishment, assignment, housekeeper):
         )
 
 
+def _pick_least_busy_housekeeper(establishment, candidates=None):
+    """Choisit la gouvernante active la moins chargee en ce moment (chambres non
+    terminees + demandes clients non terminees qui lui sont deja assignees), en
+    departageant au hasard entre celles a egalite.
+
+    Avant, ce choix se faisait par un tirage purement aleatoire (`random.choice`)
+    parmi toutes les gouvernantes actives : avec une petite equipe (2-3 personnes,
+    frequent pour un hotel), quelques tirages de suite peuvent tomber plusieurs
+    fois sur la meme personne par pur hasard - statistiquement normal, mais percu
+    (a juste titre) comme injuste par l'utilisateur. Departager par charge reelle
+    rend la repartition visiblement equitable au lieu de dependre de la chance.
+
+    `candidates` permet de restreindre le choix a un sous-ensemble deja filtre
+    (ex: uniquement les gouvernantes libres pour un check-out) ; par defaut,
+    toutes les gouvernantes actives de l'etablissement.
+    """
+    if candidates is None:
+        candidates = list(
+            StaffMember.objects.filter(
+                establishment=establishment,
+                role=StaffMember.Role.HOUSEKEEPING,
+                is_active=True,
+            )
+        )
+    if not candidates:
+        return None
+    workloads = {}
+    for staff in candidates:
+        active_rooms = RoomAssignment.objects.filter(assigned_to=staff).exclude(
+            status__in=[RoomAssignment.Status.DONE, RoomAssignment.Status.CANCELED],
+        ).count()
+        active_requests = GuestRequest.objects.filter(assigned_to=staff).exclude(
+            status__in=[GuestRequest.Status.DONE, GuestRequest.Status.CANCELLED],
+        ).count()
+        workloads[staff.id] = active_rooms + active_requests
+    lowest = min(workloads.values())
+    least_busy = [staff for staff in candidates if workloads[staff.id] == lowest]
+    return random.choice(least_busy)
+
+
 def _try_assign_free_housekeeper(establishment, assignment):
     """Tente d'affecter une affectation encore libre (assigned_to=None) a une gouvernante
     disponible. Une gouvernante est consideree occupee si elle a deja une affectation avec
@@ -625,7 +666,7 @@ def _try_assign_free_housekeeper(establishment, assignment):
     if not free_team:
         _notify_managers_all_housekeepers_busy(establishment, assignment)
         return None
-    chosen = random.choice(free_team)
+    chosen = _pick_least_busy_housekeeper(establishment, candidates=free_team)
     assignment.assigned_to = chosen
     assignment.save(update_fields=['assigned_to'])
     _notify(
@@ -4149,11 +4190,29 @@ def public_room_service(request, slug, room_number, code):
 
     if request.method == 'GET':
         orders = reservation.pos_orders.filter(placed_by_guest=True).prefetch_related('items', 'items__product').order_by('-created_at')[:20]
+        guest_orders_total = reservation.pos_orders.filter(placed_by_guest=True).aggregate(
+            total=Sum('total_amount'),
+        )['total'] or Decimal('0')
+        folio = _folio_summary(reservation)
+        stay = {
+            'arrival_date': reservation.arrival_date.isoformat(),
+            'departure_date': reservation.departure_date.isoformat(),
+            'nights': folio['nights'],
+            'room_rate': float(_reservation_rate(reservation)),
+            'currency': reservation.currency,
+            'paid_total': folio['paid_total'],
+            'gross_total': folio['gross_total'],
+            'balance': folio['balance'],
+            'guest_orders_total': float(_money(guest_orders_total)),
+        }
         return JsonResponse({
             'hotel': {'name': establishment.name, 'slug': establishment.slug},
             'room': {'number': reservation.room.number},
             'guest_name': reservation.guest.full_name,
             'currency': establishment.default_currency,
+            'local_currency': establishment.local_currency,
+            'exchange_rate': float(establishment.exchange_rate),
+            'stay': stay,
             'products': [_stock_product_payload(product) for product in products],
             'orders': [_pos_order_payload(order) for order in orders],
         })
@@ -4269,8 +4328,9 @@ def public_guest_request(request, slug, room_number, code):
     vers le bon role (Housekeeping / Maintenance / Reception) via
     GUEST_REQUEST_ROLES, sans jamais generer de charge facturable. Une demande
     de serviettes/nettoyage est en plus confiee a une Gouvernante precise
-    (l'affectation en cours sur la chambre si elle existe, sinon une Gouvernante
-    active tiree au sort) pour que chacune ne voie que ce qui lui appartient.
+    (l'affectation en cours sur la chambre si elle existe, sinon la Gouvernante
+    active la moins chargee du moment - voir _pick_least_busy_housekeeper) pour
+    que chacune ne voie que ce qui lui appartient.
     """
     establishment = get_object_or_404(Establishment, slug=slug)
     access_code = (code or '').strip().upper()
@@ -4295,9 +4355,9 @@ def public_guest_request(request, slug, room_number, code):
     message = (data.get('message') or '').strip()[:280]
 
     # Serviettes/nettoyage : confie a la Gouvernante en charge de la chambre (son
-    # affectation en cours), et a defaut a une Gouvernante active tiree au sort
-    # parmi celles de l'etablissement, pour que la demande appartienne a une
-    # personne precise plutot qu'a tout le service.
+    # affectation en cours), et a defaut a la Gouvernante active la moins chargee
+    # du moment (voir _pick_least_busy_housekeeper), pour que la demande
+    # appartienne a une personne precise plutot qu'a tout le service.
     assigned_to = None
     if request_type in {GuestRequest.RequestType.TOWELS, GuestRequest.RequestType.CLEANING}:
         current_assignment = RoomAssignment.objects.filter(
@@ -4308,13 +4368,7 @@ def public_guest_request(request, slug, room_number, code):
         if current_assignment:
             assigned_to = current_assignment.assigned_to
         else:
-            housekeeping_staff = list(StaffMember.objects.filter(
-                establishment=establishment,
-                role=StaffMember.Role.HOUSEKEEPING,
-                is_active=True,
-            ))
-            if housekeeping_staff:
-                assigned_to = random.choice(housekeeping_staff)
+            assigned_to = _pick_least_busy_housekeeper(establishment)
 
     guest_request = GuestRequest.objects.create(
         establishment=establishment,
