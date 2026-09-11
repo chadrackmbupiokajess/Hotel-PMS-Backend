@@ -178,6 +178,7 @@ def _folio_summary(reservation):
     accommodation = (_reservation_rate(reservation) * nights) - reservation.discount
     charges = reservation.folio_charges.exclude(service=FolioCharge.Service.PAYMENT)
     charges = charges.exclude(service=FolioCharge.Service.REFUND)
+    charges = charges.exclude(service=FolioCharge.Service.DEPOSIT)
     payments = reservation.folio_charges.filter(service=FolioCharge.Service.PAYMENT)
     refunds = reservation.folio_charges.filter(service=FolioCharge.Service.REFUND)
     service_total = sum((charge.amount for charge in charges), Decimal('0'))
@@ -1739,6 +1740,16 @@ def reservation_collection(request):
         source=source,
         status=Reservation.ReservationStatus.CONFIRMED,
     )
+    if deposit > 0:
+        FolioCharge.objects.create(
+            reservation=reservation,
+            service=FolioCharge.Service.DEPOSIT,
+            description='Acompte a la reservation',
+            amount=deposit,
+            currency=reservation.currency,
+            created_by=request.user,
+        )
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.PAYMENT, 'FolioCharge', f'Acompte a la reservation: {deposit} {reservation.currency}', reservation.id, request=request)
 
     return JsonResponse({'reservation': _reservation_payload(reservation)}, status=201)
 
@@ -1946,6 +1957,7 @@ def reservation_detail(request, reservation_id):
         return JsonResponse({'error': 'Tarif ou reduction invalide.'}, status=400)
     if deposit < 0:
         return JsonResponse({'error': 'Acompte invalide.'}, status=400)
+    previous_deposit = reservation.deposit
 
     reservation.guest.full_name = guest_name
     reservation.guest.phone = guest_phone
@@ -1960,6 +1972,31 @@ def reservation_detail(request, reservation_id):
     reservation.deposit = deposit
     reservation.source = source
     reservation.save(update_fields=['arrival_date', 'departure_date', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
+    # L'acompte modifie ici (champ direct sur la reservation) doit aussi apparaitre comme une
+    # ecriture folio datee et attribuee, sinon il n'est jamais compte dans le "montant journalier"
+    # du receptionniste ni dans l'historique de service (voir _folio_summary : le champ deposit
+    # reste la seule source du total encaisse, cette ecriture est purement une trace d'audit).
+    deposit_delta = deposit - previous_deposit
+    if deposit_delta > 0:
+        FolioCharge.objects.create(
+            reservation=reservation,
+            service=FolioCharge.Service.DEPOSIT,
+            description='Acompte complementaire',
+            amount=deposit_delta,
+            currency=reservation.currency,
+            created_by=request.user,
+        )
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.PAYMENT, 'FolioCharge', f'Acompte complementaire: {deposit_delta} {reservation.currency}', reservation.id, request=request)
+    elif deposit_delta < 0:
+        FolioCharge.objects.create(
+            reservation=reservation,
+            service=FolioCharge.Service.REFUND,
+            description='Correction de l acompte',
+            amount=-deposit_delta,
+            currency=reservation.currency,
+            created_by=request.user,
+        )
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.PAYMENT, 'FolioCharge', f'Correction de l acompte: {-deposit_delta} {reservation.currency}', reservation.id, request=request)
     if reservation.status == Reservation.ReservationStatus.CHECKED_IN and previous_room.id != room.id:
         previous_room.status = Room.RoomStatus.CLEANING
         previous_room.housekeeping_status = Room.HousekeepingStatus.DIRTY
@@ -1967,6 +2004,8 @@ def reservation_detail(request, reservation_id):
         room.status = Room.RoomStatus.OCCUPIED
         room.housekeeping_status = Room.HousekeepingStatus.INSPECTED
         room.save(update_fields=['status', 'housekeeping_status'])
+    if deposit_delta != 0:
+        reservation.refresh_from_db()
     return JsonResponse({'reservation': _reservation_payload(reservation)})
 
 

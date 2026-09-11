@@ -243,6 +243,7 @@ class FolioCharge(models.Model):
         RESTAURANT = 'restaurant', 'Restaurant'
         BAR = 'bar', 'Bar'
         LAUNDRY = 'laundry', 'Blanchisserie'
+        DEPOSIT = 'deposit', 'Acompte'
         PAYMENT = 'payment', 'Paiement'
         REFUND = 'refund', 'Remboursement'
 
