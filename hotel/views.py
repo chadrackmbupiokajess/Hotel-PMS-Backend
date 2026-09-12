@@ -38,6 +38,7 @@ from .models import (
     MaintenanceTicket,
     ManagerApproval,
     Notification,
+    NotificationRead,
     PosCashSession,
     PosOrder,
     PosOrderItem,
@@ -107,6 +108,92 @@ GUEST_REQUEST_ROLES = {
     GuestRequest.RequestType.RECEPTION: {StaffMember.Role.RECEPTIONIST},
     GuestRequest.RequestType.OTHER: {StaffMember.Role.RECEPTIONIST},
 }
+
+# Cle = type de Notification "diffusion etablissement" (recipient=None, cf. _notify),
+# valeur = role(s) RBAC concerne(s) par ce type d'alerte. Une notification adressee a
+# une personne precise (recipient=<user>, ex: une commande room-service pour la Cuisine
+# ou le Serveur/Barman, une chambre affectee a une Gouvernante) reste toujours visible
+# uniquement pour cette personne, quel que soit son role - cette table ne sert qu'a
+# filtrer les diffusions generales. Sans ce filtre, n'importe quel role (ex: Cuisine)
+# voyait TOUTES les diffusions (stock, incidents, reservations...) et pouvait les
+# marquer comme lues via "Tout marquer comme lu" : comme is_read est un champ unique
+# sur la notification (pas un statut par destinataire), ce clic la marquait lue pour
+# tout le monde, y compris pour le role qui devait reellement la traiter (ex: Manager),
+# qui la voyait alors disparaitre des "non lues" sans jamais l'avoir vue.
+NOTIFICATION_BROADCAST_ROLES = {
+    Notification.NotificationType.RESERVATION: {StaffMember.Role.MANAGER, StaffMember.Role.RECEPTIONIST},
+    Notification.NotificationType.HOUSEKEEPING: {StaffMember.Role.MANAGER, StaffMember.Role.HOUSEKEEPING},
+    Notification.NotificationType.MAINTENANCE: {StaffMember.Role.MANAGER, StaffMember.Role.MAINTENANCE},
+    Notification.NotificationType.STOCK: {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT},
+    Notification.NotificationType.FINANCE: {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT},
+    Notification.NotificationType.SYSTEM: {StaffMember.Role.MANAGER},
+}
+
+
+def _notifications_visible_to(establishment, staff):
+    """Notifications qu'un membre du personnel a le droit de voir (et donc de marquer
+    comme lues) : les siennes en propre (recipient=lui, toujours visibles quel que soit
+    le type) plus les diffusions generales (recipient=None) dont le type concerne son
+    role (voir NOTIFICATION_BROADCAST_ROLES) - jamais une diffusion destinee a un autre
+    role. Utilise par notification_collection (cloche) et management_dashboard.
+    """
+    allowed_types = [
+        notification_type
+        for notification_type, roles in NOTIFICATION_BROADCAST_ROLES.items()
+        if staff.role in roles
+    ]
+    return establishment.notifications.filter(
+        Q(recipient=staff.user) | Q(recipient__isnull=True, notification_type__in=allowed_types)
+    )
+
+
+def _broadcast_read_map(notifications, user):
+    """Pour un lot de notifications deja filtrees par _notifications_visible_to, indique
+    lesquelles des diffusions generales (recipient=None) cette personne precise a deja
+    lues elle-meme (voir NotificationRead). Chacun a son propre etat de lecture sur une
+    diffusion partagee : Chadrack peut l'avoir marquee lue pendant que Mbu ne l'a pas
+    encore lue, meme s'ils la voient tous les deux. Renvoie {notification_id: read_at}
+    uniquement pour celles que `user` a lues - une notification absente du dict est donc
+    non lue pour lui.
+    """
+    broadcast_ids = [notification.id for notification in notifications if notification.recipient_id is None]
+    if not broadcast_ids:
+        return {}
+    return dict(
+        NotificationRead.objects.filter(notification_id__in=broadcast_ids, user=user).values_list('notification_id', 'read_at')
+    )
+
+
+def _mark_notifications_read_for(notifications, user):
+    """Marque `notifications` comme lues du point de vue de `user` uniquement :
+    - une notification adressee a lui personnellement (recipient=user) met a jour son
+      propre is_read/read_at (elle n'a qu'un seul lecteur possible, pas d'ambiguite) ;
+    - une diffusion generale (recipient=None) obtient une ligne NotificationRead pour
+      cet utilisateur precis, sans toucher a la notification elle-meme ni a la vue des
+      autres personnes qui la voient aussi (voir NOTIFICATION_BROADCAST_ROLES). C'est ce
+      qui garantit que "Tout marquer comme lu" chez l'un n'efface jamais les non-lues de
+      quelqu'un d'autre.
+    Renvoie la liste des notifications personnelles (recipient=user) effectivement
+    marquees lues ici, pour _ack_sent_orders_from_notifications (les diffusions
+    generales ne portent jamais de related_order_ids).
+    """
+    personal = [notification for notification in notifications if notification.recipient_id == user.id]
+    broadcast = [notification for notification in notifications if notification.recipient_id is None]
+    if personal:
+        Notification.objects.filter(id__in=[notification.id for notification in personal]).update(is_read=True, read_at=timezone.now())
+    if broadcast:
+        NotificationRead.objects.bulk_create(
+            [NotificationRead(notification=notification, user=user) for notification in broadcast],
+            ignore_conflicts=True,
+        )
+    return personal
+
+
+def _unread_notification_count(establishment, staff):
+    visible = _notifications_visible_to(establishment, staff)
+    personal_unread = visible.filter(recipient=staff.user, is_read=False).count()
+    broadcast_unread = visible.filter(recipient__isnull=True).exclude(reads__user=staff.user).count()
+    return personal_unread + broadcast_unread
 
 
 def _payload(request):
@@ -478,7 +565,19 @@ def _audit_payload(log):
     }
 
 
-def _notification_payload(notification):
+def _notification_payload(notification, broadcast_read_at=None):
+    """broadcast_read_at : pour une diffusion generale (recipient=None) uniquement, la
+    date a laquelle LA PERSONNE QUI REGARDE l'a lue elle-meme (voir _broadcast_read_map),
+    ou None si elle ne l'a pas encore lue - Notification.is_read/read_at ne refletent le
+    "lu" que pour une notification adressee a une personne precise, cf. leur docstring
+    dans models.py.
+    """
+    if notification.recipient_id is None:
+        is_read = broadcast_read_at is not None
+        read_at = broadcast_read_at
+    else:
+        is_read = notification.is_read
+        read_at = notification.read_at
     return {
         'id': notification.id,
         'notification_type': notification.notification_type,
@@ -487,10 +586,10 @@ def _notification_payload(notification):
         'priority_label': notification.get_priority_display(),
         'title': notification.title,
         'message': notification.message,
-        'is_read': notification.is_read,
+        'is_read': is_read,
         'related_order_ids': notification.related_order_ids or [],
         'created_at': notification.created_at.isoformat(),
-        'read_at': notification.read_at.isoformat() if notification.read_at else None,
+        'read_at': read_at.isoformat() if read_at else None,
     }
 
 
@@ -704,43 +803,86 @@ def _auto_assign_checkout_cleaning(establishment, room, actor_user):
 
 def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
     """Une commande passee depuis la chambre (Restaurant/Bar/Blanchisserie) doit
-    prevenir 2 postes en parallele, chacun individuellement plutot qu'en diffusion
-    generale : le Serveur/Barman (qui doit la preparer) et la Gouvernante choisie
-    (qui devra l'apporter en chambre une fois prete - voir _pick_least_busy_housekeeper
-    et le passage a 'ready' dans pos_order_detail). La Direction reste egalement
-    informee, comme pour les autres flux d'affectation de cette session.
+    prevenir les postes concernes en parallele, chacun individuellement plutot qu'en
+    diffusion generale, et seulement ceux qui ont reellement quelque chose a faire :
+    - Bar/Blanchisserie : le Serveur/Barman, qui la prepare et la sert lui-meme de bout
+      en bout (voir pos_order_detail) ;
+    - Restaurant : la Cuisine, qui la prepare (voir kitchen_ticket_collection) - le
+      Serveur/Barman n'a ici aucune action et n'a donc pas besoin d'en etre notifie
+      (il ne verrait qu'une carte passive sans rien pouvoir y faire).
+    Dans les 2 cas, la Gouvernante choisie (qui devra l'apporter en chambre une fois
+    prete - voir _pick_least_busy_housekeeper et _notify_order_ready_for_delivery) et
+    la Direction restent informees de l'ensemble de la commande, comme pour les autres
+    flux d'affectation de cette session.
 
     La commande arrive au statut SENT ("Envoyee", pas encore "Recue" - voir
-    public_room_service). related_order_ids sur la notification Serveur/Barman fait
-    passer la/les commande(s) a RECEIVED des que l'un d'eux clique "Marquer comme lu"
+    public_room_service). related_order_ids sur la notification du poste responsable
+    (Serveur/Barman pour Bar/Blanchisserie, Cuisine pour Restaurant) fait passer la/les
+    commande(s) concernee(s) a RECEIVED des que l'un d'eux clique "Marquer comme lu"
     dessus (voir notification_collection) : c'est cet accuse de lecture, et lui seul,
     qui vaut confirmation de prise en charge - pas celles de la Gouvernante ou de la
     Direction, qui ne font qu'informer.
     """
     room_number = reservation.room.number
     description = ', '.join(f'{order.get_service_display()} ({order.order_number})' for order in orders)
-    order_ids = [order.id for order in orders]
+    restaurant_orders = [order for order in orders if order.service == PosOrder.Service.RESTAURANT]
+    other_orders = [order for order in orders if order.service != PosOrder.Service.RESTAURANT]
 
-    servers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.SERVER, is_active=True)
-    for server in servers:
-        _notify(
-            establishment,
-            title=f'Nouvelle commande - Chambre {room_number}',
-            message=f'A preparer : {description}'[:280],
-            notification_type=Notification.NotificationType.RESERVATION,
-            priority=Notification.Priority.HIGH,
-            recipient=server.user,
-            related_order_ids=order_ids,
-        )
+    if other_orders:
+        other_description = ', '.join(f'{order.get_service_display()} ({order.order_number})' for order in other_orders)
+        other_ids = [order.id for order in other_orders]
+        servers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.SERVER, is_active=True)
+        for server in servers:
+            _notify(
+                establishment,
+                title=f'Nouvelle commande - Chambre {room_number}',
+                message=f'A preparer : {other_description}'[:280],
+                notification_type=Notification.NotificationType.RESERVATION,
+                priority=Notification.Priority.HIGH,
+                recipient=server.user,
+                related_order_ids=other_ids,
+            )
+
+    if restaurant_orders:
+        restaurant_description = ', '.join(f'{order.get_service_display()} ({order.order_number})' for order in restaurant_orders)
+        restaurant_ids = [order.id for order in restaurant_orders]
+        kitchen_staff = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.KITCHEN, is_active=True)
+        for staff in kitchen_staff:
+            _notify(
+                establishment,
+                title=f'Nouvelle commande - Chambre {room_number}',
+                message=f'A preparer : {restaurant_description}'[:280],
+                notification_type=Notification.NotificationType.RESERVATION,
+                priority=Notification.Priority.HIGH,
+                recipient=staff.user,
+                related_order_ids=restaurant_ids,
+            )
 
     if housekeeper:
+        # Nomme le/les poste(s) qui prepare(nt) reellement CES commandes precises (voir
+        # le decoupage other_orders/restaurant_orders plus haut) : une commande Restaurant
+        # est preparee par la Cuisine, jamais par le Serveur/Barman qui n'y touche pas -
+        # le mentionner par erreur induisait la Gouvernante en erreur sur qui attendre.
+        if other_orders and restaurant_orders:
+            who = 'le Serveur/Barman et la Cuisine les auront marquees pretes'
+        elif restaurant_orders:
+            who = "la Cuisine l'aura marquee prete" if len(restaurant_orders) == 1 else 'la Cuisine les aura marquees pretes'
+        else:
+            who = "le Serveur/Barman l'aura marquee prete" if len(other_orders) == 1 else 'le Serveur/Barman les aura marquees pretes'
+        apportez = 'apportez-les' if len(orders) > 1 else 'apportez-la'
         _notify(
             establishment,
             title=f'Commande a livrer - Chambre {room_number}',
-            message=f'Des que le Serveur/Barman la marque prete, apportez-la en chambre {room_number} : {description}'[:280],
+            message=f'Des que {who}, {apportez} en chambre {room_number} : {description}'[:280],
             notification_type=Notification.NotificationType.HOUSEKEEPING,
             priority=Notification.Priority.NORMAL,
             recipient=housekeeper.user,
+            # Permet a la Gouvernante de voir le detail (articles, note...) en cliquant
+            # sur sa notification - voir housekeeping_delivery_collection. Sans effet sur
+            # le statut SENT->RECEIVED de la commande : _ack_sent_orders_from_notifications
+            # ignore volontairement les notifications HOUSEKEEPING (elle n'est pas celle
+            # qui prepare).
+            related_order_ids=[order.id for order in orders],
         )
 
     managers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.MANAGER, is_active=True)
@@ -770,6 +912,7 @@ def _notify_order_ready_for_delivery(order):
         notification_type=Notification.NotificationType.HOUSEKEEPING,
         priority=Notification.Priority.HIGH,
         recipient=order.assigned_housekeeper.user,
+        related_order_ids=[order.id],
     )
 
 
@@ -999,15 +1142,24 @@ def _notify(establishment, title, message, notification_type=Notification.Notifi
 
 
 def _ack_sent_orders_from_notifications(notifications):
-    """Des qu'une notification liee a une/des commande(s) chambre (related_order_ids,
-    voir _notify_new_guest_order) est marquee lue, ces commandes passent de SENT
-    ("Envoyee") a RECEIVED ("Recue") : c'est cet accuse de lecture du Serveur/Barman qui
-    vaut confirmation de prise en charge (voir PosOrder.Status.SENT), pas la simple
-    creation de la commande. N'a aucun effet sur une commande deja au-dela de SENT.
+    """Des qu'une notification "Nouvelle commande" (notification_type=RESERVATION,
+    voir _notify_new_guest_order) adressee au poste responsable de la preparation
+    (Serveur/Barman ou Cuisine) et liee a une/des commande(s) chambre
+    (related_order_ids) est marquee lue, ces commandes passent de SENT ("Envoyee") a
+    RECEIVED ("Recue") : c'est cet accuse de lecture du poste qui prepare qui vaut
+    confirmation de prise en charge (voir PosOrder.Status.SENT), pas la simple creation
+    de la commande. N'a aucun effet sur une commande deja au-dela de SENT.
+
+    Les notifications HOUSEKEEPING adressees a la Gouvernante ("Commande a livrer",
+    "Commande prete") portent elles aussi related_order_ids - uniquement pour lui
+    permettre de voir le detail de la commande en cliquant (voir
+    housekeeping_delivery_collection) - et sont volontairement exclues ici : la
+    Gouvernante n'est pas celle qui prepare, la lecture de sa propre notification ne
+    doit donc jamais faire progresser le statut de la commande a sa place.
     """
     order_ids = set()
     for notification in notifications:
-        if notification.related_order_ids:
+        if notification.related_order_ids and notification.notification_type == Notification.NotificationType.RESERVATION:
             order_ids.update(notification.related_order_ids)
     if order_ids:
         PosOrder.objects.filter(id__in=order_ids, status=PosOrder.Status.SENT).update(status=PosOrder.Status.RECEIVED)
@@ -2927,7 +3079,8 @@ def management_dashboard(request):
     assignments = establishment.room_assignments.select_related('room', 'room__category', 'assigned_to', 'assigned_to__user')[:30]
     checklists = establishment.housekeeping_checklists.select_related('room', 'validated_by')[:20]
     audit_logs = establishment.audit_logs.select_related('user')[:20]
-    notifications = establishment.notifications.filter(Q(recipient=request.user) | Q(recipient__isnull=True))[:20]
+    notifications = list(_notifications_visible_to(establishment, current_staff)[:20])
+    notifications_broadcast_read_at = _broadcast_read_map(notifications, current_staff.user)
     approvals = establishment.manager_approvals.select_related('reservation', 'reservation__guest', 'reservation__room', 'requested_by', 'reviewed_by')[:30]
     suppliers = establishment.suppliers.all()
     purchase_orders = establishment.purchase_orders.select_related('supplier', 'created_by').prefetch_related('lines__product')[:30]
@@ -2946,8 +3099,8 @@ def management_dashboard(request):
             'room_assignments': [_assignment_payload(assignment) for assignment in assignments],
             'housekeeping_checklists': [_checklist_payload(checklist) for checklist in checklists],
             'audit_logs': [_audit_payload(log) for log in audit_logs],
-            'notifications': [_notification_payload(notification) for notification in notifications],
-            'unread_notifications': establishment.notifications.filter(Q(recipient=request.user) | Q(recipient__isnull=True), is_read=False).count(),
+            'notifications': [_notification_payload(notification, notifications_broadcast_read_at.get(notification.id)) for notification in notifications],
+            'unread_notifications': _unread_notification_count(establishment, current_staff),
             'manager_approvals': [_approval_payload(approval) for approval in approvals],
             'suppliers': [_supplier_payload(supplier) for supplier in suppliers],
             'purchase_orders': [_purchase_order_payload(order) for order in purchase_orders],
@@ -3409,7 +3562,10 @@ def kitchen_ticket_collection(request):
         orders = establishment.pos_orders.filter(
             service=PosOrder.Service.RESTAURANT,
             status__in=active_statuses,
-        ).select_related('room', 'reservation', 'table').prefetch_related('items', 'items__product').order_by('created_at')
+        # Plus recente en premier (comme l'historique juste en dessous) : la Cuisine doit
+        # voir tout de suite ce qui vient d'arriver, plutot que de devoir faire defiler
+        # au-dela des tickets les plus anciens pour la retrouver.
+        ).select_related('room', 'reservation', 'table').prefetch_related('items', 'items__product').order_by('-created_at')
         history = establishment.pos_orders.filter(
             service=PosOrder.Service.RESTAURANT,
             status=PosOrder.Status.SERVED,
@@ -3435,7 +3591,35 @@ def kitchen_ticket_collection(request):
     if not order.kitchen_printed_at:
         order.kitchen_printed_at = timezone.now()
     order.save(update_fields=['status', 'kitchen_printed_at'])
+    # Commande chambre marquee prete par la Cuisine : la Gouvernante deja chargee de la
+    # livrer (voir _notify_new_guest_order) doit en etre avertie exactement comme quand
+    # c'est le Serveur/Barman qui marque prete depuis pos_order_detail - sinon une
+    # commande Restaurant restait prete sans jamais prevenir personne pour aller la
+    # chercher.
+    if status == PosOrder.Status.READY:
+        _notify_order_ready_for_delivery(order)
     return JsonResponse({'order': _pos_order_payload(order)})
+
+
+@csrf_exempt
+@require_http_methods(['GET'])
+def housekeeping_delivery_collection(request):
+    """Commandes chambre (room-service) dont la Gouvernante connectee a la charge de la
+    livraison (PosOrder.assigned_housekeeper, voir _pick_least_busy_housekeeper). Lui
+    permet de voir le detail complet (articles, note...) depuis ses notifications
+    "Commande a livrer" / "Commande prete" (qui portent son id en related_order_ids,
+    voir _notify_new_guest_order et _notify_order_ready_for_delivery) sans lui donner
+    acces au module POS complet (tables, encaissement...) qui reste reserve au
+    Serveur/Barman et a la Direction.
+    """
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if current_staff.role != StaffMember.Role.HOUSEKEEPING:
+        return JsonResponse({'error': 'Acces reserve a la Gouvernante.'}, status=403)
+
+    orders = current_staff.pos_orders_to_deliver.select_related('room', 'reservation', 'table').prefetch_related('items', 'items__product').order_by('-created_at')[:40]
+    return JsonResponse({'orders': [_pos_order_payload(order) for order in orders]})
 
 
 @csrf_exempt
@@ -3762,28 +3946,34 @@ def notification_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
 
-    notifications = current_staff.establishment.notifications.filter(Q(recipient=request.user) | Q(recipient__isnull=True))
+    notifications = _notifications_visible_to(current_staff.establishment, current_staff)
     if request.method == 'PATCH':
         data = _payload(request)
         notification_id = data.get('notification_id')
         if notification_id == 'all':
-            unread = list(notifications.filter(is_read=False))
-            notifications.filter(is_read=False).update(is_read=True, read_at=timezone.now())
-            _ack_sent_orders_from_notifications(unread)
+            # "Non lues du point de vue de current_staff.user" : ses propres notifications
+            # (recipient=lui) avec is_read=False, plus les diffusions generales qu'il n'a
+            # pas encore lues lui-meme (voir _mark_notifications_read_for / NotificationRead)
+            # - jamais celles qu'un collegue a deja lues pour son propre compte.
+            unread = list(
+                notifications.filter(Q(recipient=current_staff.user, is_read=False) | Q(recipient__isnull=True))
+                .exclude(recipient__isnull=True, reads__user=current_staff.user)
+            )
+            acked = _mark_notifications_read_for(unread, current_staff.user)
+            _ack_sent_orders_from_notifications(acked)
         else:
             try:
                 notification = notifications.get(id=notification_id)
             except (Notification.DoesNotExist, ValueError, TypeError):
                 return JsonResponse({'error': 'Notification introuvable.'}, status=404)
-            notification.is_read = True
-            notification.read_at = timezone.now()
-            notification.save(update_fields=['is_read', 'read_at'])
-            _ack_sent_orders_from_notifications([notification])
+            acked = _mark_notifications_read_for([notification], current_staff.user)
+            _ack_sent_orders_from_notifications(acked)
 
     notifications = notifications[:40]
+    broadcast_read_at = _broadcast_read_map(notifications, current_staff.user)
     return JsonResponse({
-        'unread_count': current_staff.establishment.notifications.filter(Q(recipient=request.user) | Q(recipient__isnull=True), is_read=False).count(),
-        'notifications': [_notification_payload(notification) for notification in notifications],
+        'unread_count': _unread_notification_count(current_staff.establishment, current_staff),
+        'notifications': [_notification_payload(notification, broadcast_read_at.get(notification.id)) for notification in notifications],
     })
 
 

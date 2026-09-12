@@ -781,6 +781,15 @@ class Notification(models.Model):
     priority = models.CharField(max_length=20, choices=Priority.choices, default=Priority.NORMAL)
     title = models.CharField(max_length=140)
     message = models.CharField(max_length=280)
+    # is_read/read_at ne font foi que pour une notification adressee a une personne
+    # precise (recipient non-nul) : elle n'a alors qu'un seul lecteur possible, donc un
+    # champ unique suffit. Pour une diffusion generale (recipient=None, visible par
+    # plusieurs personnes a la fois, voir _notifications_visible_to cote views.py), le
+    # "lu" doit etre individuel a chacun - sinon des que l'une des personnes la marque
+    # lue, elle disparaitrait des "non lues" de tous les autres alors qu'ils ne l'ont
+    # jamais vue. C'est a ca que sert NotificationRead ci-dessous : une ligne par
+    # personne qui a effectivement lu cette diffusion, is_read/read_at restant a leurs
+    # valeurs par defaut (False/None) pour ce type de notification.
     is_read = models.BooleanField(default=False)
     # Commandes chambre (PosOrder) concernees par cette notification, quand il y en a
     # (ex: la notification "Nouvelle commande" envoyee au Serveur/Barman) : permet de
@@ -797,6 +806,28 @@ class Notification(models.Model):
 
     def __str__(self):
         return f'{self.establishment.name} - {self.title}'
+
+
+class NotificationRead(models.Model):
+    """Accuse de lecture individuel d'une diffusion generale (Notification.recipient=
+    None). Chaque personne qui la marque comme lue obtient sa propre ligne ici, sans
+    affecter la vue des autres : Chadrack peut avoir tout lu pendant que Mbu n'a encore
+    rien lu, meme s'ils voient exactement les memes diffusions (voir
+    _notifications_visible_to cote views.py). Sans objet pour une notification adressee
+    a une personne precise : celle-ci utilise directement Notification.is_read/read_at,
+    puisqu'elle n'a qu'un seul lecteur possible.
+    """
+    notification = models.ForeignKey(Notification, on_delete=models.CASCADE, related_name='reads')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='hotel_notification_reads')
+    read_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['notification', 'user'], name='unique_notification_read_per_user'),
+        ]
+
+    def __str__(self):
+        return f'{self.user} - {self.notification_id}'
 
 
 class RoomAssignment(models.Model):
