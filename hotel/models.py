@@ -482,10 +482,19 @@ class PosOrder(models.Model):
     class Status(models.TextChoices):
         OPEN = 'open', 'Ouverte'
         HELD = 'held', 'En attente'
+        # Etat initial d'une commande passee par un client depuis sa chambre (voir
+        # public_room_service) : elle n'est pas encore "Recue" tant qu'aucun
+        # Serveur/Barman ne l'a vue - le passage a RECEIVED se fait uniquement quand
+        # l'un d'eux clique "Marquer comme lu" sur la notification correspondante
+        # (voir notification_collection et Notification.related_order_ids), pas a la
+        # creation. Les commandes creees par le personnel (POS salle) demarrent
+        # directement a OPEN/HELD comme avant, sans jamais passer par SENT.
+        SENT = 'sent', 'Envoyee'
         RECEIVED = 'received', 'Recue'
         PREPARING = 'preparing', 'En preparation'
         READY = 'ready', 'Prete'
         SERVED = 'served', 'Servie'
+        GUEST_RECEIVED = 'guest_received', 'Recue par le client'
         PAID = 'paid', 'Paye'
         ROOM_CHARGED = 'room_charged', 'Transfere sur chambre'
         REFUNDED = 'refunded', 'Remboursee'
@@ -503,6 +512,7 @@ class PosOrder(models.Model):
     status = models.CharField(max_length=24, choices=Status.choices)
     table = models.ForeignKey(PosTable, on_delete=models.SET_NULL, null=True, blank=True, related_name='orders')
     assigned_server = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders_served')
+    assigned_housekeeper = models.ForeignKey(StaffMember, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders_to_deliver')
     split_payments = models.JSONField(default=list, blank=True)
     discount_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     tip_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
@@ -699,7 +709,12 @@ class GuestRequest(models.Model):
     resolved_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
-        ordering = ('status', '-created_at')
+        # Anciennement trie par statut (alphabetique) puis date : comme 'new' vient
+        # apres 'in_progress', 'done' etc. dans l'ordre alphabetique, les demandes
+        # fraichement recues finissaient tout en bas de la liste cote personnel au
+        # lieu d'etre visibles en premier. Ordre purement chronologique decroissant
+        # pour que la plus recente soit toujours en tete, quel que soit son statut.
+        ordering = ('-created_at',)
 
     def __str__(self):
         return f'{self.establishment.name} - Chambre {self.room_id and self.room.number} - {self.get_request_type_display()}'
@@ -767,6 +782,13 @@ class Notification(models.Model):
     title = models.CharField(max_length=140)
     message = models.CharField(max_length=280)
     is_read = models.BooleanField(default=False)
+    # Commandes chambre (PosOrder) concernees par cette notification, quand il y en a
+    # (ex: la notification "Nouvelle commande" envoyee au Serveur/Barman) : permet de
+    # faire passer automatiquement ces commandes de SENT a RECEIVED des que cette
+    # notification precise est marquee lue (voir notification_collection), et
+    # d'afficher le detail de la commande depuis la notification cote frontend.
+    # Vide pour toute notification qui ne concerne pas une commande.
+    related_order_ids = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     read_at = models.DateTimeField(null=True, blank=True)
 

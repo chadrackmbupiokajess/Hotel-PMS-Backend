@@ -488,6 +488,7 @@ def _notification_payload(notification):
         'title': notification.title,
         'message': notification.message,
         'is_read': notification.is_read,
+        'related_order_ids': notification.related_order_ids or [],
         'created_at': notification.created_at.isoformat(),
         'read_at': notification.read_at.isoformat() if notification.read_at else None,
     }
@@ -699,6 +700,77 @@ def _auto_assign_checkout_cleaning(establishment, room, actor_user):
         )
     _try_assign_free_housekeeper(establishment, assignment)
     return assignment
+
+
+def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
+    """Une commande passee depuis la chambre (Restaurant/Bar/Blanchisserie) doit
+    prevenir 2 postes en parallele, chacun individuellement plutot qu'en diffusion
+    generale : le Serveur/Barman (qui doit la preparer) et la Gouvernante choisie
+    (qui devra l'apporter en chambre une fois prete - voir _pick_least_busy_housekeeper
+    et le passage a 'ready' dans pos_order_detail). La Direction reste egalement
+    informee, comme pour les autres flux d'affectation de cette session.
+
+    La commande arrive au statut SENT ("Envoyee", pas encore "Recue" - voir
+    public_room_service). related_order_ids sur la notification Serveur/Barman fait
+    passer la/les commande(s) a RECEIVED des que l'un d'eux clique "Marquer comme lu"
+    dessus (voir notification_collection) : c'est cet accuse de lecture, et lui seul,
+    qui vaut confirmation de prise en charge - pas celles de la Gouvernante ou de la
+    Direction, qui ne font qu'informer.
+    """
+    room_number = reservation.room.number
+    description = ', '.join(f'{order.get_service_display()} ({order.order_number})' for order in orders)
+    order_ids = [order.id for order in orders]
+
+    servers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.SERVER, is_active=True)
+    for server in servers:
+        _notify(
+            establishment,
+            title=f'Nouvelle commande - Chambre {room_number}',
+            message=f'A preparer : {description}'[:280],
+            notification_type=Notification.NotificationType.RESERVATION,
+            priority=Notification.Priority.HIGH,
+            recipient=server.user,
+            related_order_ids=order_ids,
+        )
+
+    if housekeeper:
+        _notify(
+            establishment,
+            title=f'Commande a livrer - Chambre {room_number}',
+            message=f'Des que le Serveur/Barman la marque prete, apportez-la en chambre {room_number} : {description}'[:280],
+            notification_type=Notification.NotificationType.HOUSEKEEPING,
+            priority=Notification.Priority.NORMAL,
+            recipient=housekeeper.user,
+        )
+
+    managers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.MANAGER, is_active=True)
+    for manager in managers:
+        _notify(
+            establishment,
+            title=f'Commande en ligne - Chambre {room_number}',
+            message=description[:280],
+            notification_type=Notification.NotificationType.RESERVATION,
+            priority=Notification.Priority.NORMAL,
+            recipient=manager.user,
+        )
+
+
+def _notify_order_ready_for_delivery(order):
+    """Quand le Serveur/Barman marque une commande chambre 'prete', la Gouvernante
+    deja chargee de la livrer (voir _notify_new_guest_order) en est avertie
+    individuellement pour aller la chercher. Le client, lui, le voit automatiquement
+    via le sondage de sa page (diff de statut cote frontend) - aucun push necessaire.
+    """
+    if not order.room_id or not order.assigned_housekeeper_id:
+        return
+    _notify(
+        order.establishment,
+        title=f'Commande prete - Chambre {order.room.number}',
+        message=f'{order.order_number} ({order.get_service_display()}) est prete : a apporter en chambre {order.room.number}.',
+        notification_type=Notification.NotificationType.HOUSEKEEPING,
+        priority=Notification.Priority.HIGH,
+        recipient=order.assigned_housekeeper.user,
+    )
 
 
 def _checklist_payload(checklist):
@@ -914,7 +986,7 @@ def _write_audit(establishment, user, action, object_type, summary, object_id=''
     )
 
 
-def _notify(establishment, title, message, notification_type=Notification.NotificationType.SYSTEM, priority=Notification.Priority.NORMAL, recipient=None):
+def _notify(establishment, title, message, notification_type=Notification.NotificationType.SYSTEM, priority=Notification.Priority.NORMAL, recipient=None, related_order_ids=None):
     return Notification.objects.create(
         establishment=establishment,
         recipient=recipient,
@@ -922,7 +994,23 @@ def _notify(establishment, title, message, notification_type=Notification.Notifi
         priority=priority,
         title=title[:140],
         message=message[:280],
+        related_order_ids=related_order_ids or [],
     )
+
+
+def _ack_sent_orders_from_notifications(notifications):
+    """Des qu'une notification liee a une/des commande(s) chambre (related_order_ids,
+    voir _notify_new_guest_order) est marquee lue, ces commandes passent de SENT
+    ("Envoyee") a RECEIVED ("Recue") : c'est cet accuse de lecture du Serveur/Barman qui
+    vaut confirmation de prise en charge (voir PosOrder.Status.SENT), pas la simple
+    creation de la commande. N'a aucun effet sur une commande deja au-dela de SENT.
+    """
+    order_ids = set()
+    for notification in notifications:
+        if notification.related_order_ids:
+            order_ids.update(notification.related_order_ids)
+    if order_ids:
+        PosOrder.objects.filter(id__in=order_ids, status=PosOrder.Status.SENT).update(status=PosOrder.Status.RECEIVED)
 
 
 def _pos_order_item_payload(item):
@@ -979,6 +1067,10 @@ def _pos_order_payload(order):
             'id': order.assigned_server_id,
             'name': order.assigned_server.user.get_full_name() or order.assigned_server.user.email,
         } if order.assigned_server else None,
+        'assigned_housekeeper': {
+            'id': order.assigned_housekeeper_id,
+            'name': order.assigned_housekeeper.user.get_full_name() or order.assigned_housekeeper.user.email,
+        } if order.assigned_housekeeper else None,
         'split_payments': order.split_payments,
         'discount_amount': float(order.discount_amount),
         'tip_amount': float(order.tip_amount),
@@ -2840,7 +2932,7 @@ def management_dashboard(request):
     suppliers = establishment.suppliers.all()
     purchase_orders = establishment.purchase_orders.select_related('supplier', 'created_by').prefetch_related('lines__product')[:30]
     purchase_requests = establishment.purchase_requests.select_related('requested_by', 'reviewed_by')[:30]
-    pos_orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by').prefetch_related('items', 'items__product')[:20]
+    pos_orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')[:20]
     cash_closures = establishment.cash_closures.select_related('validated_by')[:12]
     return JsonResponse(
         {
@@ -2993,7 +3085,7 @@ def pos_order_collection(request):
     products = establishment.stock_products.filter(zone__in=pos_zones)
 
     if request.method == 'GET':
-        orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product')[:40]
+        orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')[:40]
         checked_in_reservations = establishment.reservations.select_related('room', 'guest', 'room__category').filter(status=Reservation.ReservationStatus.CHECKED_IN)
         return JsonResponse({
             'products': [_stock_product_payload(product) for product in products],
@@ -3123,7 +3215,7 @@ def pos_order_collection(request):
         if split_total != _money(total):
             return JsonResponse({'error': 'Le total des paiements partages doit egaler le total du ticket.'}, status=400)
 
-    open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
+    open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.SENT, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
     status = requested_status if requested_status in open_statuses else PosOrder.Status.ROOM_CHARGED if payment_method == PosOrder.PaymentMethod.ROOM_CHARGE else PosOrder.Status.PAID
     with transaction.atomic():
         order = PosOrder.objects.create(
@@ -3181,7 +3273,7 @@ def pos_order_collection(request):
         order.kitchen_printed_at = timezone.now()
         order.save(update_fields=['kitchen_printed_at'])
 
-    order = PosOrder.objects.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product').get(id=order.id)
+    order = PosOrder.objects.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product').get(id=order.id)
     return JsonResponse({
         'order': _pos_order_payload(order),
         'products': [_stock_product_payload(product) for product in products],
@@ -3199,13 +3291,16 @@ def pos_order_detail(request, order_id):
 
     establishment = current_staff.establishment
     order = get_object_or_404(
-        PosOrder.objects.select_related('table', 'reservation', 'room', 'assigned_server', 'assigned_server__user').prefetch_related('items', 'items__product'),
+        PosOrder.objects.select_related(
+            'table', 'reservation', 'room', 'assigned_server', 'assigned_server__user',
+            'assigned_housekeeper', 'assigned_housekeeper__user',
+        ).prefetch_related('items', 'items__product'),
         id=order_id,
         establishment=establishment,
     )
     data = _payload(request)
     action = (data.get('action') or '').strip()
-    open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
+    open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.SENT, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
 
     if action == 'status':
         status = data.get('status')
@@ -3218,6 +3313,11 @@ def pos_order_detail(request, order_id):
             order.table.status = PosTable.Status.FREE if status not in open_statuses else PosTable.Status.OCCUPIED
             order.table.save(update_fields=['status'])
         order.save(update_fields=['status', 'kitchen_printed_at'])
+        # Commande chambre marquee prete par le Serveur/Barman : la Gouvernante deja
+        # chargee de la livrer (assignee des la creation, voir _notify_new_guest_order)
+        # en est avertie individuellement pour aller la chercher et l'apporter.
+        if status == PosOrder.Status.READY:
+            _notify_order_ready_for_delivery(order)
         return JsonResponse({'order': _pos_order_payload(order)})
 
     if action == 'transfer_table':
@@ -3667,7 +3767,9 @@ def notification_collection(request):
         data = _payload(request)
         notification_id = data.get('notification_id')
         if notification_id == 'all':
+            unread = list(notifications.filter(is_read=False))
             notifications.filter(is_read=False).update(is_read=True, read_at=timezone.now())
+            _ack_sent_orders_from_notifications(unread)
         else:
             try:
                 notification = notifications.get(id=notification_id)
@@ -3676,6 +3778,7 @@ def notification_collection(request):
             notification.is_read = True
             notification.read_at = timezone.now()
             notification.save(update_fields=['is_read', 'read_at'])
+            _ack_sent_orders_from_notifications([notification])
 
     notifications = notifications[:40]
     return JsonResponse({
@@ -4189,7 +4292,7 @@ def public_room_service(request, slug, room_number, code):
     products = establishment.stock_products.filter(zone__in=service_zones, is_available=True, quantity__gt=0)
 
     if request.method == 'GET':
-        orders = reservation.pos_orders.filter(placed_by_guest=True).prefetch_related('items', 'items__product').order_by('-created_at')[:20]
+        orders = reservation.pos_orders.filter(placed_by_guest=True).select_related('assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product').order_by('-created_at')[:20]
         guest_orders_total = reservation.pos_orders.filter(placed_by_guest=True).aggregate(
             total=Sum('total_amount'),
         )['total'] or Decimal('0')
@@ -4242,6 +4345,11 @@ def public_room_service(request, slug, room_number, code):
             'options': (item_data.get('options') or '').strip()[:180],
         })
 
+    # Une seule Gouvernante est choisie pour toute la commande (meme si elle couvre
+    # plusieurs zones/tickets), pas une par ticket : c'est elle qui ira chercher et
+    # apportera l'ensemble en chambre une fois pret (voir _notify_new_guest_order).
+    delivery_housekeeper = _pick_least_busy_housekeeper(establishment)
+
     created_order_ids = []
     with transaction.atomic():
         for zone, zone_items in by_zone.items():
@@ -4252,9 +4360,12 @@ def public_room_service(request, slug, room_number, code):
                 service=zone,
                 customer_type=PosOrder.CustomerType.ROOM,
                 payment_method=PosOrder.PaymentMethod.ROOM_CHARGE,
-                status=PosOrder.Status.RECEIVED,
+                # Pas encore "Recue" : elle ne le devient qu'une fois qu'un Serveur/Barman a
+                # cliqué sa notification (voir notification_collection) - voir PosOrder.Status.SENT.
+                status=PosOrder.Status.SENT,
                 reservation=reservation,
                 room=reservation.room,
+                assigned_housekeeper=delivery_housekeeper,
                 total_amount=0,
                 currency=establishment.default_currency,
                 note=note[:240],
@@ -4298,13 +4409,6 @@ def public_room_service(request, slug, room_number, code):
                 amount=order.total_amount,
                 currency=order.currency,
             )
-            _notify(
-                establishment,
-                title=f'Commande en ligne - Chambre {reservation.room.number}',
-                message=f'{order.get_service_display()} : {description}'[:280],
-                notification_type=Notification.NotificationType.RESERVATION,
-                priority=Notification.Priority.HIGH,
-            )
             _write_audit(
                 establishment,
                 None,
@@ -4316,7 +4420,8 @@ def public_room_service(request, slug, room_number, code):
             )
             created_order_ids.append(order.id)
 
-    orders = PosOrder.objects.filter(id__in=created_order_ids).prefetch_related('items', 'items__product')
+    orders = PosOrder.objects.filter(id__in=created_order_ids).select_related('room', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')
+    _notify_new_guest_order(establishment, reservation, list(orders), delivery_housekeeper)
     return JsonResponse({'orders': [_pos_order_payload(order) for order in orders]}, status=201)
 
 
@@ -4407,3 +4512,62 @@ def public_guest_request(request, slug, room_number, code):
         request=request,
     )
     return JsonResponse({'request': _guest_request_payload(guest_request)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def public_room_service_order_ack(request, slug, room_number, code, order_id):
+    """Espace client en chambre : le client accuse reception d'une commande une fois
+    que la Gouvernante la lui a apportee. Autorise uniquement sur une commande qui lui
+    appartient (meme reservation) et seulement quand le Serveur/Barman l'a deja marquee
+    'prete' - evite un accuse premature ou renvoye en double. Ferme le cycle demande par
+    l'utilisateur : commande -> Serveur/Barman prepare -> Gouvernante livre -> client
+    confirme reception.
+    """
+    establishment = get_object_or_404(Establishment, slug=slug)
+    access_code = (code or '').strip().upper()
+
+    try:
+        reservation = establishment.reservations.select_related('room').get(
+            room__number=room_number,
+            guest_access_code=access_code,
+            status=Reservation.ReservationStatus.CHECKED_IN,
+        )
+    except Reservation.DoesNotExist:
+        return _guest_access_error(establishment, room_number, access_code)
+
+    try:
+        order = reservation.pos_orders.select_related('assigned_housekeeper', 'assigned_housekeeper__user').get(
+            id=order_id,
+            placed_by_guest=True,
+        )
+    except (PosOrder.DoesNotExist, ValueError, TypeError):
+        return JsonResponse({'error': 'Commande introuvable.'}, status=404)
+
+    if order.status == PosOrder.Status.GUEST_RECEIVED:
+        return JsonResponse({'order': _pos_order_payload(order)})
+    if order.status != PosOrder.Status.READY:
+        return JsonResponse({'error': "Cette commande n'est pas encore prete a etre confirmee."}, status=409)
+
+    order.status = PosOrder.Status.GUEST_RECEIVED
+    order.save(update_fields=['status'])
+
+    if order.assigned_housekeeper:
+        _notify(
+            establishment,
+            title=f'Commande recue - Chambre {reservation.room.number}',
+            message=f'Le client confirme avoir recu la commande {order.order_number}.',
+            notification_type=Notification.NotificationType.RESERVATION,
+            priority=Notification.Priority.LOW,
+            recipient=order.assigned_housekeeper.user,
+        )
+    _write_audit(
+        establishment,
+        None,
+        AuditLog.Action.UPDATE,
+        'PosOrder',
+        f'Client confirme reception commande {order.order_number} (chambre {reservation.room.number})',
+        order.id,
+        request=request,
+    )
+    return JsonResponse({'order': _pos_order_payload(order)})

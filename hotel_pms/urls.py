@@ -72,4 +72,5 @@ urlpatterns = [
     path('api/public/hotels/<slug:slug>/', views.public_establishment_site, name='public_establishment_site'),
     path('api/public/hotels/<slug:slug>/room-service/<str:room_number>/<str:code>/', views.public_room_service, name='public_room_service'),
     path('api/public/hotels/<slug:slug>/room-service/<str:room_number>/<str:code>/requests/', views.public_guest_request, name='public_guest_request'),
+    path('api/public/hotels/<slug:slug>/room-service/<str:room_number>/<str:code>/orders/<int:order_id>/ack/', views.public_room_service_order_ack, name='public_room_service_order_ack'),
 ]
