@@ -50,6 +50,7 @@ urlpatterns = [
     path('api/reception/cash-stations/', views.reception_cash_station_collection, name='reception_cash_station_collection'),
     path('api/channel-manager/sync/', views.channel_manager_sync, name='channel_manager_sync'),
     path('api/management/dashboard/', views.management_dashboard, name='management_dashboard'),
+    path('api/management/period-finance/', views.manager_period_finance, name='manager_period_finance'),
     path('api/management/settings/', views.establishment_settings, name='establishment_settings'),
     path('api/management/approvals/', views.manager_approval_collection, name='manager_approval_collection'),
     path('api/management/purchase-requests/', views.purchase_request_collection, name='purchase_request_collection'),

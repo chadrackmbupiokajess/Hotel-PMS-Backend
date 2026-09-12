@@ -4,7 +4,7 @@ import random
 import re
 import secrets
 import string
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth import authenticate, login, logout
@@ -3060,6 +3060,242 @@ def staff_collection(request):
     )
 
     return JsonResponse({'staff': _staff_payload(staff)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET'])
+def manager_period_finance(request):
+    # KPIs financiers du tableau de bord Direction, pour une periode donnee
+    # (jour/semaine/mois/trimestre/annee/perso). Deux choses sont corrigees ici par rapport a un
+    # calcul naif cote frontend :
+    # 1) Contrairement a `management_dashboard` et `pos_order_collection` (qui ne renvoient que
+    #    les commandes POS les plus recentes, plafonnees a 20/40 pour rester legers sur les
+    #    ecrans operationnels), cet endpoint interroge TOUTES les commandes POS de la periode
+    #    demandee directement en base : aucune commande payee ou transferee sur chambre n'est
+    #    ignoree, meme si l'etablissement en a plus de 20/40 sur la periode choisie.
+    # 2) L'argent encaisse par la Reception (acomptes, paiements ulterieurs, reglements de note)
+    #    est lu directement dans les lignes FolioCharge (DEPOSIT/PAYMENT/REFUND), a leur date
+    #    reelle d'encaissement (`created_at`) - et non plus a partir de la valeur comptable
+    #    figee de la note (`accommodation_total`, attribuee a la date d'arrivee). Sans ca, un
+    #    paiement supplementaire encaisse APRES la creation de la reservation (via
+    #    `folio_charge_collection`) n'apparaissait jamais dans aucun total du tableau de bord.
+    # Voir aussi les `buckets` : memes totaux, decoupes par tranche de `bucket_days` jours (pour
+    # le graphique d'evolution et les mini-courbes des KPI). Et `transactions` : le detail ligne
+    # par ligne de chaque encaissement de la periode courante (journal), pour que le Manager
+    # puisse voir le detail derriere le total agrege, pas seulement le chiffre du KPI.
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
+        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+
+    establishment = current_staff.establishment
+
+    def _parse_date(value):
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, '%Y-%m-%d').date()
+        except ValueError:
+            return None
+
+    current_from = _parse_date(request.GET.get('from'))
+    current_to = _parse_date(request.GET.get('to'))
+    if not current_from or not current_to:
+        return JsonResponse({'error': 'Parametres from/to invalides (format attendu: AAAA-MM-JJ).'}, status=400)
+    previous_from = _parse_date(request.GET.get('previous_from'))
+    previous_to = _parse_date(request.GET.get('previous_to'))
+    try:
+        bucket_days = max(1, int(request.GET.get('bucket_days') or 1))
+    except (TypeError, ValueError):
+        bucket_days = 1
+
+    paid_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED]
+    cash_folio_services = [FolioCharge.Service.DEPOSIT, FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND]
+
+    def _folio_cash_collected(date_from, date_to):
+        # Argent reellement encaisse a la reception sur les notes clients (acomptes a l'arrivee
+        # + tout paiement ulterieur, y compris le reglement d'une note "room charge" au depart),
+        # quelle que soit la date d'arrivee de la reservation - seule la date reelle de
+        # l'encaissement (created_at de la ligne FolioCharge) compte. C'est ce qui manquait
+        # avant : un paiement supplementaire enregistre apres la creation de la reservation
+        # (`folio_charge_collection`) n'etait jamais repris dans aucun total du tableau de bord.
+        if not date_from or not date_to:
+            return 0.0
+        charges = FolioCharge.objects.filter(
+            reservation__establishment=establishment,
+            created_at__date__gte=date_from,
+            created_at__date__lte=date_to,
+            service__in=cash_folio_services,
+        )
+        collected = Decimal('0')
+        for row in charges.values('service').annotate(total=Sum('amount')):
+            amount = row['total'] or Decimal('0')
+            if row['service'] == FolioCharge.Service.REFUND:
+                collected -= amount
+            else:
+                collected += amount
+        return float(collected)
+
+    def _totals_for_range(date_from, date_to):
+        empty = {
+            'restaurant': 0.0, 'bar': 0.0, 'laundry': 0.0, 'total': 0.0,
+            'paid_total': 0.0, 'room_charged_total': 0.0, 'orders_count': 0,
+            'folio_collected': 0.0, 'cash_collected_total': 0.0,
+        }
+        if not date_from or not date_to:
+            return empty
+        orders = establishment.pos_orders.filter(
+            created_at__date__gte=date_from,
+            created_at__date__lte=date_to,
+            status__in=paid_statuses,
+        )
+        paid_orders = orders.filter(status=PosOrder.Status.PAID)
+        totals = dict(empty)
+        # Repartition Restaurant/Bar/Blanchisserie : uniquement les commandes reellement
+        # encaissees sur le moment (payees en especes/carte), pas les room-charges - une
+        # room-charge est une dette ajoutee a la note du client, pas encore de l'argent recu ;
+        # elle est comptee plus bas (folio_collected) le jour ou le client regle sa note.
+        for row in paid_orders.values('service').annotate(total=Sum('total_amount')):
+            if row['service'] in ('restaurant', 'bar', 'laundry'):
+                totals[row['service']] = float(row['total'] or 0)
+        totals['total'] = totals['restaurant'] + totals['bar'] + totals['laundry']
+        totals['paid_total'] = float(paid_orders.aggregate(total=Sum('total_amount'))['total'] or 0)
+        totals['room_charged_total'] = float(orders.filter(status=PosOrder.Status.ROOM_CHARGED).aggregate(total=Sum('total_amount'))['total'] or 0)
+        totals['orders_count'] = orders.count()
+        totals['folio_collected'] = _folio_cash_collected(date_from, date_to)
+        totals['cash_collected_total'] = totals['paid_total'] + totals['folio_collected']
+        return totals
+
+    current_totals = _totals_for_range(current_from, current_to)
+    previous_totals = _totals_for_range(previous_from, previous_to)
+
+    # Repartition des memes commandes (periode courante uniquement) en tranches de bucket_days
+    # jours, pour le graphique d'evolution et les mini-courbes des cartes KPI - meme decoupage
+    # que celui calcule cote frontend (voir evolutionData dans page.tsx), pour que les deux
+    # tableaux (nombre de tranches, dates de debut) correspondent exactement.
+    total_days = (current_to - current_from).days
+    bucket_count = (total_days // bucket_days) + 1
+    # Uniquement les commandes reellement encaissees (status=PAID) pour la courbe d'evolution -
+    # une room-charge n'est comptee comme argent encaisse que le jour ou elle est reglee (voir
+    # bucket_folio_charges plus bas, qui capte ce reglement via une FolioCharge de type PAYMENT).
+    bucket_orders = list(
+        establishment.pos_orders.filter(
+            created_at__date__gte=current_from,
+            created_at__date__lte=current_to,
+            status=PosOrder.Status.PAID,
+        ).values('created_at', 'total_amount')
+    )
+    bucket_folio_charges = list(
+        FolioCharge.objects.filter(
+            reservation__establishment=establishment,
+            created_at__date__gte=current_from,
+            created_at__date__lte=current_to,
+            service__in=cash_folio_services,
+        ).values('created_at', 'amount', 'service')
+    )
+    buckets = []
+    for index in range(bucket_count):
+        bucket_start = current_from + timedelta(days=index * bucket_days)
+        bucket_end = min(bucket_start + timedelta(days=bucket_days - 1), current_to)
+        bucket_service_total = 0.0
+        bucket_orders_count = 0
+        for order in bucket_orders:
+            created_at = order['created_at']
+            order_date = timezone.localtime(created_at).date() if timezone.is_aware(created_at) else created_at.date()
+            if bucket_start <= order_date <= bucket_end:
+                bucket_service_total += float(order['total_amount'] or 0)
+                bucket_orders_count += 1
+        bucket_folio_total = Decimal('0')
+        for charge in bucket_folio_charges:
+            created_at = charge['created_at']
+            charge_date = timezone.localtime(created_at).date() if timezone.is_aware(created_at) else created_at.date()
+            if bucket_start <= charge_date <= bucket_end:
+                amount = charge['amount'] or Decimal('0')
+                bucket_folio_total += -amount if charge['service'] == FolioCharge.Service.REFUND else amount
+        buckets.append({
+            'start': bucket_start.isoformat(),
+            'service_revenue': bucket_service_total,
+            'folio_collected': float(bucket_folio_total),
+            'cash_collected': bucket_service_total + float(bucket_folio_total),
+            'orders_count': bucket_orders_count,
+        })
+
+    # Journal detaille des encaissements de la periode courante : chaque ligne individuelle
+    # d'argent reellement recu (acompte, paiement, reglement de note - remboursements en negatif)
+    # cote Reception, plus chaque commande POS reellement payee sur le moment cote
+    # Restaurant/Bar/Blanchisserie - pour que le Manager puisse voir le detail (pas seulement le
+    # total agrege) derriere le "Chiffre d'affaires" affiche, filtre exactement par la meme
+    # periode (jour/semaine/mois/trimestre/annee/personnalisee) que les KPIs ci-dessus. Limite a
+    # `TRANSACTIONS_LIMIT` lignes les plus recentes pour rester leger a l'affichage - contrairement
+    # au plafond `[:20]`/`[:40]` corrige plus haut, cette limite ne touche JAMAIS les totaux/KPIs
+    # (calcules plus haut sans aucune limite), uniquement cette liste de detail pour consultation
+    # humaine ; `total_count` indique le nombre reel de lignes sur la periode.
+    TRANSACTIONS_LIMIT = 300
+    POS_SERVICE_LABELS = {
+        PosOrder.Service.RESTAURANT: 'Restaurant',
+        PosOrder.Service.BAR: 'Bar',
+        PosOrder.Service.LAUNDRY: 'Blanchisserie',
+    }
+    FOLIO_SERVICE_LABELS = {
+        FolioCharge.Service.DEPOSIT: 'Acompte',
+        FolioCharge.Service.PAYMENT: 'Paiement',
+        FolioCharge.Service.REFUND: 'Remboursement',
+    }
+    transaction_items = []
+    period_folio_charges = FolioCharge.objects.filter(
+        reservation__establishment=establishment,
+        created_at__date__gte=current_from,
+        created_at__date__lte=current_to,
+        service__in=cash_folio_services,
+    ).select_related('reservation', 'reservation__guest', 'reservation__room')
+    for charge in period_folio_charges:
+        amount = float(charge.amount)
+        if charge.service == FolioCharge.Service.REFUND:
+            amount = -amount
+        guest = charge.reservation.guest if charge.reservation else None
+        room = charge.reservation.room if charge.reservation else None
+        transaction_items.append({
+            'id': f'folio-{charge.id}',
+            'created_at': charge.created_at.isoformat(),
+            'source_label': 'Reception',
+            'service_label': FOLIO_SERVICE_LABELS.get(charge.service, charge.service),
+            'description': charge.description,
+            'guest_name': guest.full_name if guest else '',
+            'room_number': room.number if room else '',
+            'amount': amount,
+            'currency': charge.currency,
+        })
+    period_paid_orders = establishment.pos_orders.filter(
+        created_at__date__gte=current_from,
+        created_at__date__lte=current_to,
+        status=PosOrder.Status.PAID,
+    ).select_related('room', 'reservation', 'reservation__guest', 'table')
+    for order in period_paid_orders:
+        guest = order.reservation.guest if order.reservation else None
+        room = order.room or (order.reservation.room if order.reservation else None)
+        transaction_items.append({
+            'id': f'pos-{order.id}',
+            'created_at': order.created_at.isoformat(),
+            'source_label': POS_SERVICE_LABELS.get(order.service, order.service),
+            'service_label': f'Commande {order.order_number}',
+            'description': order.note or (order.table.name if order.table else ''),
+            'guest_name': guest.full_name if guest else '',
+            'room_number': room.number if room else '',
+            'amount': float(order.total_amount),
+            'currency': order.currency,
+        })
+    transaction_items.sort(key=lambda item: item['created_at'], reverse=True)
+
+    return JsonResponse({
+        'current': current_totals,
+        'previous': previous_totals,
+        'buckets': buckets,
+        'transactions': {
+            'items': transaction_items[:TRANSACTIONS_LIMIT],
+            'total_count': len(transaction_items),
+        },
+    })
 
 
 @csrf_exempt
