@@ -139,6 +139,29 @@ class StaffMember(models.Model):
         return f'{self.user.get_full_name() or self.user.username} - {self.get_role_display()}'
 
 
+class StaffSessionToken(models.Model):
+    """Jeton d'identite propre a UN SEUL onglet de navigateur, en complement du cookie de session
+    Django (partage par TOUS les onglets d'un meme navigateur). Sans ce jeton, ouvrir par exemple un
+    onglet Reception (connecte en Receptionniste) et un onglet Finance (connecte en Comptable) dans le
+    meme navigateur faisait que se connecter sur l'un ecrasait silencieusement l'identite utilisee par
+    l'autre des son prochain appel API (meme cookie de session pour les deux onglets) - provoquant des
+    erreurs "Acces reserve" cote Reception et un arret silencieux du rafraichissement AJAX cote Finance.
+    Le frontend garde ce jeton dans `sessionStorage` (propre a chaque onglet, jamais partage - contrairement
+    a un cookie ou a `localStorage`) et l'envoie via l'en-tete `X-Staff-Token` sur chaque appel ; voir
+    `_current_staff()` cote backend, qui l'utilise en PRIORITE absolue sur le cookie de session des qu'il
+    est present (jamais de repli silencieux sur le cookie partage dans ce cas)."""
+
+    token = models.CharField(max_length=64, unique=True, db_index=True)
+    staff = models.ForeignKey(StaffMember, on_delete=models.CASCADE, related_name='session_tokens')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at',)
+
+    def __str__(self):
+        return f'Jeton onglet - {self.staff}'
+
+
 class Reservation(models.Model):
     class ReservationStatus(models.TextChoices):
         PENDING = 'pending', 'En attente'

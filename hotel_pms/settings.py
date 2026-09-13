@@ -47,6 +47,10 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    # Doit rester APRES AuthenticationMiddleware : remplace request.user par l'identite du jeton
+    # d'onglet (en-tete X-Staff-Token) quand il est present, pour isoler chaque onglet de navigateur -
+    # voir StaffTokenAuthMiddleware dans hotel/middleware.py pour le contexte complet du bug corrige.
+    'hotel.middleware.StaffTokenAuthMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]

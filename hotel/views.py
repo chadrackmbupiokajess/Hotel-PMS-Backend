@@ -55,6 +55,7 @@ from .models import (
     RoomAssignment,
     RoomCategory,
     StaffMember,
+    StaffSessionToken,
     StockMovement,
     StockProduct,
     Supplier,
@@ -1469,12 +1470,32 @@ def _management_summary(establishment):
 
 
 def _current_staff(request):
+    # request.user est deja correctement resolu ici, que la requete vienne d'un cookie de session
+    # Django classique OU d'un jeton d'onglet X-Staff-Token (voir StaffTokenAuthMiddleware dans
+    # hotel/middleware.py, qui substitue request.user AVANT que la vue ne s'execute) - aucune
+    # difference de traitement necessaire a cet endroit entre les deux cas.
     if not request.user.is_authenticated:
         return None
     try:
         return request.user.hotel_staff
     except StaffMember.DoesNotExist:
         return None
+
+
+def _issue_staff_session_token(staff):
+    """Cree un nouveau jeton d'identite propre a UN SEUL onglet de navigateur pour ce membre du
+    personnel (voir StaffSessionToken dans models.py et StaffTokenAuthMiddleware dans
+    hotel/middleware.py) et le renvoie - a inclure dans la reponse JSON de connexion, jamais dans
+    `_staff_payload()` (reutilise ailleurs, ex. liste d'equipe, ou un jeton ne doit jamais fuiter).
+    Corrige le bug signale par l'utilisateur : le cookie de session Django etant partage par tous
+    les onglets d'un meme navigateur, se connecter sur un onglet Finance (Comptable) ecrasait
+    silencieusement l'identite utilisee par un onglet Reception (Receptionniste) deja ouvert a
+    cote, des son prochain appel API - provoquant des "Acces reserve" cote Reception et un arret
+    silencieux du rafraichissement AJAX cote Finance. Le jeton, lui, est stocke cote frontend dans
+    `sessionStorage` (jamais partage entre onglets, contrairement a un cookie ou a `localStorage`)."""
+    token = secrets.token_urlsafe(32)
+    StaffSessionToken.objects.create(token=token, staff=staff)
+    return token
 
 
 def health(request):
@@ -1544,6 +1565,7 @@ def register_establishment(request):
             role=StaffMember.Role.MANAGER,
         )
         login(request, manager)
+        token = _issue_staff_session_token(staff)
 
     return JsonResponse(
         {
@@ -1555,6 +1577,7 @@ def register_establishment(request):
             'manager_configured': True,
             'is_public': establishment.is_public,
             'staff': _staff_payload(staff),
+            'token': token,
         },
         status=201,
     )
@@ -1594,8 +1617,9 @@ def create_establishment_manager(request, slug):
         role=StaffMember.Role.MANAGER,
     )
     login(request, manager)
+    token = _issue_staff_session_token(staff)
 
-    return JsonResponse({'staff': _staff_payload(staff)}, status=201)
+    return JsonResponse({'staff': _staff_payload(staff), 'token': token}, status=201)
 
 
 @csrf_exempt
@@ -1646,8 +1670,9 @@ def login_staff(request):
         return JsonResponse({'error': "Ce compte n'appartient pas a cet hotel."}, status=403)
 
     login(request, user)
+    token = _issue_staff_session_token(staff)
     _write_audit(staff.establishment, user, AuditLog.Action.LOGIN, 'StaffMember', 'Connexion a l espace hotel', staff.id, request=request)
-    return JsonResponse({'staff': _staff_payload(staff)})
+    return JsonResponse({'staff': _staff_payload(staff), 'token': token})
 
 
 @csrf_exempt
@@ -1656,6 +1681,12 @@ def logout_staff(request):
     current_staff = _current_staff(request)
     if current_staff:
         _write_audit(current_staff.establishment, request.user, AuditLog.Action.LOGOUT, 'StaffMember', 'Deconnexion de l espace hotel', current_staff.id, request=request)
+    # Invalide uniquement le jeton de CET onglet (voir StaffSessionToken/StaffTokenAuthMiddleware) -
+    # jamais tous les jetons de ce membre du personnel, pour ne pas deconnecter un autre onglet ou il
+    # serait toujours connecte avec le meme compte.
+    incoming_token = request.headers.get('X-Staff-Token')
+    if incoming_token:
+        StaffSessionToken.objects.filter(token=incoming_token).delete()
     logout(request)
     return JsonResponse({'status': 'signed_out'})
 
