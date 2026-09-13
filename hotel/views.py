@@ -488,6 +488,10 @@ def _stock_movement_payload(movement):
         'id': movement.id,
         'product_id': movement.product_id,
         'product_name': movement.product.name,
+        # Zone du produit concerne (bar/restaurant/...), pour que le frontend puisse separer
+        # l'affichage des mouvements par zone sans avoir a recroiser avec la liste des produits.
+        'zone': movement.product.zone,
+        'zone_label': movement.product.get_zone_display(),
         'movement_type': movement.movement_type,
         'movement_type_label': movement.get_movement_type_display(),
         'quantity': float(movement.quantity),
@@ -1329,7 +1333,32 @@ def _cash_closure_payload(closure):
 
 
 def _cash_summary(establishment):
+    # "Montant theorique" (et donc l'ecart calcule a chaque Cloture de caisse) : ne doit compter que
+    # l'argent encaisse DEPUIS LA DERNIERE CLOTURE VALIDEE - comme un vrai tiroir-caisse remis a zero a
+    # chaque comptage - jamais depuis la toute premiere utilisation du logiciel. Sans cette bornage,
+    # l'ecart affiche a partir de la 2e cloture n'aurait plus aucun sens : il engloberait encore tout ce
+    # qui avait deja ete compte et valide lors de la cloture precedente, et grossirait mecaniquement a
+    # chaque nouvelle cloture au lieu de refleter un vrai controle du jour. S'il n'y a jamais eu de
+    # cloture pour cet etablissement, on part du debut (comportement historique, inchange).
+    last_closure = establishment.cash_closures.order_by('-created_at').first()
+    since = last_closure.created_at if last_closure else None
+
     paid_orders = establishment.pos_orders.filter(status=PosOrder.Status.PAID)
+    # Encaissements Reception (acompte/paiement/remboursement) lus directement dans les lignes
+    # FolioCharge, a leur date reelle d'encaissement (`created_at`) - et non plus a partir du champ
+    # mutable `reservation.deposit` (qui n'a pas d'horodatage propre : impossible de le borner "depuis
+    # la derniere cloture" - et qui provoquait au passage un double comptage quand un acompte etait
+    # diminue, puisque la baisse etait deja reperee dans ce champ ET comptee une seconde fois via la
+    # ligne FolioCharge REFUND correspondante). Meme principe que `_folio_cash_collected` dans
+    # `manager_period_finance`.
+    reception_charges = FolioCharge.objects.filter(
+        reservation__establishment=establishment,
+        service__in=[FolioCharge.Service.DEPOSIT, FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND],
+    )
+    if since:
+        paid_orders = paid_orders.filter(created_at__gt=since)
+        reception_charges = reception_charges.filter(created_at__gt=since)
+
     pos_by_method = {
         method: _money(paid_orders.filter(payment_method=method).aggregate(total=Sum('total_amount'))['total'])
         for method in [
@@ -1340,14 +1369,13 @@ def _cash_summary(establishment):
             PosOrder.PaymentMethod.AIRTEL_MONEY,
         ]
     }
+    # Room charge : solde actuellement en cours (charge sur note client, pas encore reglee) - un solde,
+    # pas un flux d'encaissement, donc volontairement JAMAIS borne par `since` : une note room-charge non
+    # reglee reste due meme apres une cloture de caisse, elle ne doit pas disparaitre de cet indicateur.
     room_charge_total = _money(establishment.pos_orders.filter(status=PosOrder.Status.ROOM_CHARGED).aggregate(total=Sum('total_amount'))['total'])
-    deposits = _money(establishment.reservations.aggregate(total=Sum('deposit'))['total'])
-    folio_payments = _money(
-        establishment.reservations.filter(folio_charges__service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('folio_charges__amount'))['total']
-    )
-    folio_refunds = _money(
-        establishment.reservations.filter(folio_charges__service=FolioCharge.Service.REFUND).aggregate(total=Sum('folio_charges__amount'))['total']
-    )
+    deposits = _money(reception_charges.filter(service=FolioCharge.Service.DEPOSIT).aggregate(total=Sum('amount'))['total'])
+    folio_payments = _money(reception_charges.filter(service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('amount'))['total'])
+    folio_refunds = _money(reception_charges.filter(service=FolioCharge.Service.REFUND).aggregate(total=Sum('amount'))['total'])
     pos_paid_total = sum(pos_by_method.values(), Decimal('0'))
     theoretical_total = pos_paid_total + deposits + folio_payments - folio_refunds
     return {
@@ -1358,6 +1386,7 @@ def _cash_summary(establishment):
         'folio_payments': float(folio_payments),
         'folio_refunds': float(folio_refunds),
         'theoretical_total': float(theoretical_total),
+        'since_last_closure': since.isoformat() if since else None,
     }
 
 
@@ -1367,19 +1396,34 @@ def _management_summary(establishment):
     deposit_total = Decimal('0')
     balance_total = Decimal('0')
     active_balance = Decimal('0')
+    # Statuts qui ne represent jamais un sejour reellement realise - une reservation Annulee ou No-show
+    # ne doit jamais compter comme du chiffre d'affaires hebergement (voir plus bas, `accommodation_total`).
+    never_realized_statuses = {Reservation.ReservationStatus.CANCELED, Reservation.ReservationStatus.NO_SHOW}
     for reservation in reservations:
         folio = _folio_summary(reservation)
-        accommodation_total += Decimal(str(folio['accommodation_total']))
+        if reservation.status not in never_realized_statuses:
+            accommodation_total += Decimal(str(folio['accommodation_total']))
         deposit_total += Decimal(str(folio['deposit']))
         balance_total += Decimal(str(folio['balance']))
         if reservation.status == Reservation.ReservationStatus.CHECKED_IN:
             active_balance += Decimal(str(folio['balance']))
 
-    service_totals = {
-        service: _money(establishment.reservations.filter(folio_charges__service=service).aggregate(total=Sum('folio_charges__amount'))['total'])
-        for service in [FolioCharge.Service.RESTAURANT, FolioCharge.Service.BAR, FolioCharge.Service.LAUNDRY, FolioCharge.Service.PAYMENT]
+    # Restaurant/Bar/Blanchisserie : interroge directement les commandes POS (comme `_cash_summary` et
+    # `manager_period_finance`), PAS les lignes FolioCharge liees a une reservation - une commande passee
+    # par un client de passage (customer_type "external", sans reservation) n'a JAMAIS de ligne FolioCharge
+    # (voir `pos_order_collection` : la ligne FolioCharge n'est creee que `if reservation and status not in
+    # open_statuses`), donc l'ancien calcul via FolioCharge ignorait silencieusement tout le chiffre
+    # d'affaires Restaurant/Bar/Blanchisserie realise avec des clients de passage - potentiellement une part
+    # importante du CA reel pour un hotel dont le restaurant/bar sert aussi des clients exterieurs. PAID et
+    # ROOM_CHARGED comptent tous les deux ici (base accrual - la vente a eu lieu - coherente avec
+    # `accommodation_total` ci-dessus, qui ne se soucie pas non plus de la date d'encaissement).
+    pos_realized_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED]
+    pos_service_totals = {
+        service: _money(establishment.pos_orders.filter(service=service, status__in=pos_realized_statuses).aggregate(total=Sum('total_amount'))['total'])
+        for service in [PosOrder.Service.RESTAURANT, PosOrder.Service.BAR, PosOrder.Service.LAUNDRY]
     }
-    gross_total = accommodation_total + service_totals[FolioCharge.Service.RESTAURANT] + service_totals[FolioCharge.Service.BAR] + service_totals[FolioCharge.Service.LAUNDRY]
+    payment_total = _money(establishment.reservations.filter(folio_charges__service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('folio_charges__amount'))['total'])
+    gross_total = accommodation_total + pos_service_totals[PosOrder.Service.RESTAURANT] + pos_service_totals[PosOrder.Service.BAR] + pos_service_totals[PosOrder.Service.LAUNDRY]
     taxable_total = gross_total * Decimal(str(establishment.tax_rate)) / Decimal('100')
     stock_products = establishment.stock_products.all()
     housekeeping_assignments = establishment.room_assignments.select_related('room', 'assigned_to', 'assigned_to__user')
@@ -1391,10 +1435,10 @@ def _management_summary(establishment):
     return {
         'finance': {
             'accommodation_revenue': float(accommodation_total),
-            'restaurant_revenue': float(service_totals[FolioCharge.Service.RESTAURANT]),
-            'bar_revenue': float(service_totals[FolioCharge.Service.BAR]),
-            'laundry_revenue': float(service_totals[FolioCharge.Service.LAUNDRY]),
-            'payments': float(service_totals[FolioCharge.Service.PAYMENT] + deposit_total),
+            'restaurant_revenue': float(pos_service_totals[PosOrder.Service.RESTAURANT]),
+            'bar_revenue': float(pos_service_totals[PosOrder.Service.BAR]),
+            'laundry_revenue': float(pos_service_totals[PosOrder.Service.LAUNDRY]),
+            'payments': float(payment_total + deposit_total),
             'gross_revenue': float(gross_total),
             'tax_amount': float(taxable_total.quantize(Decimal('0.01'))),
             'open_balance': float(active_balance),
@@ -3310,7 +3354,13 @@ def management_dashboard(request):
     establishment = current_staff.establishment
     products = establishment.stock_products.all()
     tickets = establishment.maintenance_tickets.select_related('room')
-    movements = StockMovement.objects.select_related('product').filter(product__establishment=establishment)[:12]
+    # Pas de plafond ici (contrairement aux [:20]/[:30] plus bas, qui restent des listes operationnelles
+    # "recentes" volontairement limitees) : le module Stocks (Manager/Comptable) pagine desormais cote
+    # frontend la liste "Derniers mouvements" et a donc besoin de la totalite des mouvements pour que la
+    # pagination soit correcte - un plafond ici avait aussi pour effet de faire sous-compter le KPI
+    # "Mouvements" du tableau de bord Direction des qu'un etablissement avait plus de 12 mouvements au
+    # total (meme bug de principe que le plafond [:20]/[:40] deja corrige sur les commandes POS).
+    movements = StockMovement.objects.select_related('product').filter(product__establishment=establishment)
     housekeeping_logs = establishment.housekeeping_logs.select_related('room', 'created_by')[:20]
     assignments = establishment.room_assignments.select_related('room', 'room__category', 'assigned_to', 'assigned_to__user')[:30]
     checklists = establishment.housekeeping_checklists.select_related('room', 'validated_by')[:20]
