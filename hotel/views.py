@@ -1373,7 +1373,11 @@ def _cash_summary(establishment):
     # Room charge : solde actuellement en cours (charge sur note client, pas encore reglee) - un solde,
     # pas un flux d'encaissement, donc volontairement JAMAIS borne par `since` : une note room-charge non
     # reglee reste due meme apres une cloture de caisse, elle ne doit pas disparaitre de cet indicateur.
-    room_charge_total = _money(establishment.pos_orders.filter(status=PosOrder.Status.ROOM_CHARGED).aggregate(total=Sum('total_amount'))['total'])
+    # GUEST_RECEIVED inclus au meme titre que ROOM_CHARGED : c'est le statut ou reste une commande de
+    # room-service une fois confirmee recue par le client (voir le commentaire equivalent dans
+    # `_management_summary` ci-dessous) - meme situation exactement (une dette room-charge en attente de
+    # reglement au depart), simplement sous un autre nom de statut.
+    room_charge_total = _money(establishment.pos_orders.filter(status__in=[PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]).aggregate(total=Sum('total_amount'))['total'])
     deposits = _money(reception_charges.filter(service=FolioCharge.Service.DEPOSIT).aggregate(total=Sum('amount'))['total'])
     folio_payments = _money(reception_charges.filter(service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('amount'))['total'])
     folio_refunds = _money(reception_charges.filter(service=FolioCharge.Service.REFUND).aggregate(total=Sum('amount'))['total'])
@@ -1418,7 +1422,16 @@ def _management_summary(establishment):
     # importante du CA reel pour un hotel dont le restaurant/bar sert aussi des clients exterieurs. PAID et
     # ROOM_CHARGED comptent tous les deux ici (base accrual - la vente a eu lieu - coherente avec
     # `accommodation_total` ci-dessus, qui ne se soucie pas non plus de la date d'encaissement).
-    pos_realized_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED]
+    # GUEST_RECEIVED ajoute (bug signale par l'utilisateur - "bar, restaurant 0") : une commande de
+    # room-service passee par le client depuis sa chambre (`placed_by_guest`) reste a ce statut precis une
+    # fois que le client a confirme l'avoir recue (voir `public_room_service_order_ack`) - elle ne devient
+    # JAMAIS ROOM_CHARGED, ce statut n'etant utilise que pour les commandes creees directement par le
+    # personnel au POS (voir `pos_order_collection`). Sans cet ajout, TOUT le chiffre d'affaires du
+    # room-service (potentiellement l'essentiel de l'activite Restaurant/Bar d'un hotel) restait invisible
+    # ici - exactement comme il restait invisible de la note du client avant le correctif jumeau dans
+    # `public_room_service_order_ack` (voir plus bas, qui cree desormais la ligne FolioCharge correspondante
+    # au meme moment).
+    pos_realized_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]
     pos_service_totals = {
         service: _money(establishment.pos_orders.filter(service=service, status__in=pos_realized_statuses).aggregate(total=Sum('total_amount'))['total'])
         for service in [PosOrder.Service.RESTAURANT, PosOrder.Service.BAR, PosOrder.Service.LAUNDRY]
@@ -3185,7 +3198,11 @@ def manager_period_finance(request):
     except (TypeError, ValueError):
         bucket_days = 1
 
-    paid_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED]
+    # GUEST_RECEIVED ajoute au meme titre que ROOM_CHARGED (voir le commentaire complet dans
+    # `_management_summary`) : une commande de room-service reste a ce statut, jamais ROOM_CHARGED, une
+    # fois que le client l'a confirmee recue - sans cet ajout, `room_charged_total` ci-dessous ignorait
+    # tout le room-service et `orders_count` sous-comptait les commandes reellement en attente de reglement.
+    paid_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]
     cash_folio_services = [FolioCharge.Service.DEPOSIT, FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND]
 
     def _folio_cash_collected(date_from, date_to):
@@ -3236,7 +3253,7 @@ def manager_period_finance(request):
                 totals[row['service']] = float(row['total'] or 0)
         totals['total'] = totals['restaurant'] + totals['bar'] + totals['laundry']
         totals['paid_total'] = float(paid_orders.aggregate(total=Sum('total_amount'))['total'] or 0)
-        totals['room_charged_total'] = float(orders.filter(status=PosOrder.Status.ROOM_CHARGED).aggregate(total=Sum('total_amount'))['total'] or 0)
+        totals['room_charged_total'] = float(orders.filter(status__in=[PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]).aggregate(total=Sum('total_amount'))['total'] or 0)
         totals['orders_count'] = orders.count()
         totals['folio_collected'] = _folio_cash_collected(date_from, date_to)
         totals['cash_collected_total'] = totals['paid_total'] + totals['folio_collected']
@@ -5030,6 +5047,19 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
     'prete' - evite un accuse premature ou renvoye en double. Ferme le cycle demande par
     l'utilisateur : commande -> Serveur/Barman prepare -> Gouvernante livre -> client
     confirme reception.
+
+    Facture aussi desormais la commande sur la note du client (bug signale par l'utilisateur :
+    "bar, restaurant 0" dans Rapport par service, alors que de vraies commandes existaient). Avant ce
+    correctif, une commande de room-service (placee par le client depuis sa chambre, toujours en
+    payment_method=ROOM_CHARGE - voir `public_room_service`) n'etait JAMAIS ajoutee au folio du client :
+    contrairement a une commande room-charge creee directement par le personnel au POS (qui cree sa
+    ligne FolioCharge des sa creation, voir `pos_order_collection`), le parcours client (creation ici PUIS
+    confirmation de reception plus tard, sans jamais repasser par `pos_order_collection`) ne creait cette
+    ligne nulle part. Consequence concrete : le montant restait invisible du solde du client (`_folio_summary`,
+    qui ne lit QUE les lignes FolioCharge, jamais les commandes POS directement) et donc n'empechait meme pas
+    un check-out sans avoir paye sa consommation - en plus d'etre absent de tous les rapports de chiffre
+    d'affaires (voir `_management_summary`/`_cash_summary`/`manager_period_finance`, qui comptent desormais
+    aussi le statut GUEST_RECEIVED comme "realise", exactement comme ROOM_CHARGED).
     """
     establishment = get_object_or_404(Establishment, slug=slug)
     access_code = (code or '').strip().upper()
@@ -5044,7 +5074,7 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
         return _guest_access_error(establishment, room_number, access_code)
 
     try:
-        order = reservation.pos_orders.select_related('assigned_housekeeper', 'assigned_housekeeper__user').get(
+        order = reservation.pos_orders.select_related('assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items').get(
             id=order_id,
             placed_by_guest=True,
         )
@@ -5056,8 +5086,21 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
     if order.status != PosOrder.Status.READY:
         return JsonResponse({'error': "Cette commande n'est pas encore prete a etre confirmee."}, status=409)
 
-    order.status = PosOrder.Status.GUEST_RECEIVED
-    order.save(update_fields=['status'])
+    with transaction.atomic():
+        order.status = PosOrder.Status.GUEST_RECEIVED
+        order.save(update_fields=['status'])
+        # Meme mecanisme que `pos_order_collection` pour une commande room-charge creee par le personnel
+        # (voir docstring ci-dessus) : une ligne FolioCharge equivalente, ajoutee au moment ou l'on sait
+        # que la commande a bien ete livree et consommee (jamais avant, pour ne jamais facturer une
+        # commande finalement non livree).
+        description = ', '.join(f'{item.product_name} x{item.quantity}' for item in order.items.all())
+        FolioCharge.objects.create(
+            reservation=reservation,
+            service=order.service,
+            description=f'{order.order_number} - {description}'[:180],
+            amount=order.total_amount,
+            currency=order.currency,
+        )
 
     if order.assigned_housekeeper:
         _notify(
