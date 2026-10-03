@@ -3261,6 +3261,11 @@ def manager_period_finance(request):
 
     current_totals = _totals_for_range(current_from, current_to)
     previous_totals = _totals_for_range(previous_from, previous_to)
+    # Totaux du jour (date locale du serveur), independants de la periode choisie : alimentent les
+    # cartes "Encaisse aujourd'hui" et "Panier moyen POS" du tableau de bord Direction, qui se
+    # basaient avant sur les 20/40 dernieres commandes et sur la valeur comptable des arrivees.
+    today_local = timezone.localdate()
+    today_totals = _totals_for_range(today_local, today_local)
 
     # Repartition des memes commandes (periode courante uniquement) en tranches de bucket_days
     # jours, pour le graphique d'evolution et les mini-courbes des cartes KPI - meme decoupage
@@ -3382,6 +3387,7 @@ def manager_period_finance(request):
     return JsonResponse({
         'current': current_totals,
         'previous': previous_totals,
+        'today': today_totals,
         'buckets': buckets,
         'transactions': {
             'items': transaction_items[:TRANSACTIONS_LIMIT],
