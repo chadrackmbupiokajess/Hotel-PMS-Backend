@@ -59,6 +59,7 @@ urlpatterns = [
     path('api/pos/orders/', views.pos_order_collection, name='pos_order_collection'),
     path('api/pos/orders/<int:order_id>/', views.pos_order_detail, name='pos_order_detail'),
     path('api/kitchen/tickets/', views.kitchen_ticket_collection, name='kitchen_ticket_collection'),
+    path('api/reports/daily-orders/', views.daily_orders_report, name='daily_orders_report'),
     path('api/housekeeping/deliveries/', views.housekeeping_delivery_collection, name='housekeeping_delivery_collection'),
     path('api/pos/tables/', views.pos_table_collection, name='pos_table_collection'),
     path('api/pos/cash-sessions/', views.pos_cash_session_collection, name='pos_cash_session_collection'),

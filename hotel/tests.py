@@ -180,7 +180,7 @@ class EstablishmentOnboardingTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()['error'], "Cet utilisateur n'existe pas dans cet hotel.")
+        self.assertEqual(response.json()['error'], "Cet utilisateur n'existe pas dans cet hôtel.")
 
     def test_overview_returns_selected_establishment_rooms(self):
         self.register_hotel('Hotel A', 'manager@a.test')

@@ -228,6 +228,7 @@ def _staff_payload(staff):
             'name': staff.establishment.name,
             'slug': staff.establishment.slug,
         },
+        'is_active': staff.is_active,
     }
 
 
@@ -279,7 +280,10 @@ def _folio_summary(reservation):
     charges = charges.exclude(service=FolioCharge.Service.REFUND)
     charges = charges.exclude(service=FolioCharge.Service.DEPOSIT)
     payments = reservation.folio_charges.filter(service=FolioCharge.Service.PAYMENT)
-    refunds = reservation.folio_charges.filter(service=FolioCharge.Service.REFUND)
+    # Les lignes REFUND "Correction de l acompte" (creees par reservation_detail quand l'acompte est
+    # diminue) ne sont qu'une trace d'audit : le champ `deposit` est deja diminue du meme montant.
+    # Les soustraire une seconde fois gonflait artificiellement le solde du client.
+    refunds = reservation.folio_charges.filter(service=FolioCharge.Service.REFUND).exclude(description='Correction de l acompte')
     service_total = sum((charge.amount for charge in charges), Decimal('0'))
     payment_total = sum((payment.amount for payment in payments), Decimal('0'))
     refund_total = sum((refund.amount for refund in refunds), Decimal('0'))
@@ -877,7 +881,7 @@ def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
         apportez = 'apportez-les' if len(orders) > 1 else 'apportez-la'
         _notify(
             establishment,
-            title=f'Commande a livrer - Chambre {room_number}',
+            title=f'Commande à livrer - Chambre {room_number}',
             message=f'Des que {who}, {apportez} en chambre {room_number} : {description}'[:280],
             notification_type=Notification.NotificationType.HOUSEKEEPING,
             priority=Notification.Priority.NORMAL,
@@ -912,8 +916,8 @@ def _notify_order_ready_for_delivery(order):
         return
     _notify(
         order.establishment,
-        title=f'Commande prete - Chambre {order.room.number}',
-        message=f'{order.order_number} ({order.get_service_display()}) est prete : a apporter en chambre {order.room.number}.',
+        title=f'Commande prête - Chambre {order.room.number}',
+        message=f'{order.order_number} ({order.get_service_display()}) est prête : à apporter en chambre {order.room.number}.',
         notification_type=Notification.NotificationType.HOUSEKEEPING,
         priority=Notification.Priority.HIGH,
         recipient=order.assigned_housekeeper.user,
@@ -1403,7 +1407,10 @@ def _management_summary(establishment):
     active_balance = Decimal('0')
     # Statuts qui ne represent jamais un sejour reellement realise - une reservation Annulee ou No-show
     # ne doit jamais compter comme du chiffre d'affaires hebergement (voir plus bas, `accommodation_total`).
-    never_realized_statuses = {Reservation.ReservationStatus.CANCELED, Reservation.ReservationStatus.NO_SHOW}
+    # Seuls les sejours reellement commences (check-in) ou termines (check-out) comptent dans le CA
+    # hebergement : une reservation encore En attente ou Confirmee pour une date future n'est pas un
+    # chiffre d'affaires realise (elle gonflait auparavant le CA et la TVA estimee).
+    never_realized_statuses = {Reservation.ReservationStatus.CANCELED, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED}
     for reservation in reservations:
         folio = _folio_summary(reservation)
         if reservation.status not in never_realized_statuses:
@@ -1490,9 +1497,14 @@ def _current_staff(request):
     if not request.user.is_authenticated:
         return None
     try:
-        return request.user.hotel_staff
+        staff = request.user.hotel_staff
     except StaffMember.DoesNotExist:
         return None
+    # Un compte desactive par la Direction perd immediatement l'acces, meme si une session etait
+    # deja ouverte (la connexion refusait deja les comptes inactifs, pas les sessions en cours).
+    if not staff.is_active:
+        return None
+    return staff
 
 
 def _issue_staff_session_token(staff):
@@ -1546,7 +1558,7 @@ def register_establishment(request):
     if not manager_email:
         return JsonResponse({'error': "L'email du manager est obligatoire."}, status=400)
     if len(password) < 8:
-        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caracteres.'}, status=400)
+        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
 
     base_slug = _compact_slug(name)
     slug = base_slug
@@ -1606,15 +1618,15 @@ def create_establishment_manager(request, slug):
     password = data.get('password') or ''
 
     if establishment.staff_members.filter(role=StaffMember.Role.MANAGER).exists():
-        return JsonResponse({'error': 'Le Manager de cet hotel existe deja.'}, status=409)
+        return JsonResponse({'error': 'Le Manager de cet hôtel existe déjà.'}, status=409)
     if not manager_name:
         return JsonResponse({'error': 'Le nom du manager est obligatoire.'}, status=400)
     if not manager_email:
         return JsonResponse({'error': "L'email du manager est obligatoire."}, status=400)
     if len(password) < 8:
-        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caracteres.'}, status=400)
+        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
     if _staff_email_exists(establishment, manager_email):
-        return JsonResponse({'error': 'Cet email est deja utilise.'}, status=409)
+        return JsonResponse({'error': 'Cet email est déjà utilisé.'}, status=409)
 
     first_name, _, last_name = manager_name.partition(' ')
     manager = User.objects.create_user(
@@ -1655,7 +1667,7 @@ def login_staff(request):
                 matched_staff = staff_match
                 break
         if matched_staff is None:
-            return JsonResponse({'error': "Cet utilisateur n'existe pas dans cet hotel."}, status=401)
+            return JsonResponse({'error': "Cet utilisateur n'existe pas dans cet hôtel."}, status=401)
         if not matched_staff.user.check_password(password):
             return JsonResponse({'error': 'Mot de passe incorrect pour cet utilisateur.'}, status=401)
         user = matched_staff.user
@@ -1667,7 +1679,7 @@ def login_staff(request):
             if len(valid_matches) == 1:
                 user = valid_matches[0].user
             elif len(staff_matches) > 1:
-                return JsonResponse({'error': "Precisez l'URL de l'hotel pour cet utilisateur."}, status=401)
+                return JsonResponse({'error': "Precisez l'URL de l'hôtel pour cet utilisateur."}, status=401)
 
     if user is None:
         return JsonResponse({'error': 'Identifiants invalides.'}, status=401)
@@ -1675,12 +1687,12 @@ def login_staff(request):
     try:
         staff = user.hotel_staff
     except StaffMember.DoesNotExist:
-        return JsonResponse({'error': 'Aucun profil hotelier associe a ce compte.'}, status=403)
+        return JsonResponse({'error': 'Aucun profil hôtelier associe à ce compte.'}, status=403)
 
     if not staff.is_active:
-        return JsonResponse({'error': 'Ce compte est desactive.'}, status=403)
+        return JsonResponse({'error': 'Ce compte est désactivé.'}, status=403)
     if hotel_slug and staff.establishment.slug != hotel_slug:
-        return JsonResponse({'error': "Ce compte n'appartient pas a cet hotel."}, status=403)
+        return JsonResponse({'error': "Ce compte n'appartient pas à cet hôtel."}, status=403)
 
     login(request, user)
     token = _issue_staff_session_token(staff)
@@ -1737,7 +1749,7 @@ def room_collection(request):
         )
 
     if current_staff.role != StaffMember.Role.MANAGER:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur.'}, status=403)
 
     data = _payload(request)
     number = (data.get('number') or '').strip()
@@ -1746,17 +1758,17 @@ def room_collection(request):
     currency = (data.get('currency') or current_staff.establishment.default_currency).strip().upper()
 
     if not number:
-        return JsonResponse({'error': 'Le numero de chambre est obligatoire.'}, status=400)
+        return JsonResponse({'error': 'Le numéro de chambre est obligatoire.'}, status=400)
     if not category_name:
-        return JsonResponse({'error': 'La categorie de chambre est obligatoire.'}, status=400)
+        return JsonResponse({'error': 'La catégorie de chambre est obligatoire.'}, status=400)
     if current_staff.establishment.rooms.filter(number=number).exists():
-        return JsonResponse({'error': 'Ce numero de chambre existe deja dans cet hotel.'}, status=409)
+        return JsonResponse({'error': 'Ce numéro de chambre existe déjà dans cet hôtel.'}, status=409)
     try:
         nightly_rate = float(nightly_rate)
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Le tarif de nuit est obligatoire.'}, status=400)
     if nightly_rate < 0:
-        return JsonResponse({'error': 'Le tarif de nuit doit etre positif.'}, status=400)
+        return JsonResponse({'error': 'Le tarif de nuit doit être positif.'}, status=400)
     if len(currency) != 3:
         return JsonResponse({'error': 'La devise doit contenir 3 lettres.'}, status=400)
 
@@ -1800,7 +1812,7 @@ def room_housekeeping_status(request, room_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     room = get_object_or_404(
         current_staff.establishment.rooms.select_related('category'),
@@ -1823,7 +1835,7 @@ def room_housekeeping_status(request, room_id):
 
     if action == 'start_cleaning':
         if room.status == Room.RoomStatus.OCCUPIED:
-            return JsonResponse({'error': 'Impossible de nettoyer une chambre occupee.'}, status=409)
+            return JsonResponse({'error': 'Impossible de nettoyer une chambre occupée.'}, status=409)
         if (
             assignment
             and assignment.assigned_to_id
@@ -1831,22 +1843,22 @@ def room_housekeeping_status(request, room_id):
             and current_staff.role != StaffMember.Role.MANAGER
         ):
             assignee_name = assignment.assigned_to.user.get_full_name() or assignment.assigned_to.user.username
-            return JsonResponse({'error': f'Cette chambre est deja assignee a {assignee_name}.'}, status=403)
+            return JsonResponse({'error': f'Cette chambre est déjà assignée a {assignee_name}.'}, status=403)
         room.status = Room.RoomStatus.CLEANING
         room.housekeeping_status = Room.HousekeepingStatus.IN_PROGRESS
     elif action == 'mark_clean':
         if room.housekeeping_status != Room.HousekeepingStatus.IN_PROGRESS:
-            return JsonResponse({'error': 'La chambre doit etre en cours de nettoyage.'}, status=409)
+            return JsonResponse({'error': 'La chambre doit être en cours de nettoyage.'}, status=409)
         room.status = Room.RoomStatus.CLEANING
         room.housekeeping_status = Room.HousekeepingStatus.CLEAN
     elif action == 'inspect':
         if room.housekeeping_status != Room.HousekeepingStatus.CLEAN:
-            return JsonResponse({'error': 'La chambre doit etre marquee propre avant inspection.'}, status=409)
+            return JsonResponse({'error': 'La chambre doit être marquée propre avant inspection.'}, status=409)
         room.status = Room.RoomStatus.AVAILABLE
         room.housekeeping_status = Room.HousekeepingStatus.INSPECTED
     elif action == 'mark_dirty':
         if room.status == Room.RoomStatus.OCCUPIED:
-            return JsonResponse({'error': 'Impossible de marquer sale une chambre occupee.'}, status=409)
+            return JsonResponse({'error': 'Impossible de marquer sale une chambre occupée.'}, status=409)
         room.status = Room.RoomStatus.CLEANING
         room.housekeeping_status = Room.HousekeepingStatus.DIRTY
     else:
@@ -1948,7 +1960,7 @@ def housekeeping_assignment_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -1967,9 +1979,9 @@ def housekeeping_assignment_collection(request):
             return JsonResponse({'error': 'Affectation introuvable.'}, status=404)
         if data.get('action') == 'final_validate':
             if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.HOUSEKEEPING}:
-                return JsonResponse({'error': 'Validation finale reservee a la Gouvernante ou au Manager.'}, status=403)
+                return JsonResponse({'error': 'Validation finale réservée à la Gouvernante ou au Manager.'}, status=403)
             if assignment.status != RoomAssignment.Status.DONE:
-                return JsonResponse({'error': 'La chambre doit etre terminee avant validation finale.'}, status=409)
+                return JsonResponse({'error': 'La chambre doit être terminée avant validation finale.'}, status=409)
             assignment.final_validated_by = request.user
             assignment.final_validated_at = timezone.now()
             assignment.final_validation_note = (data.get('final_validation_note') or '').strip()
@@ -1991,7 +2003,7 @@ def housekeeping_assignment_collection(request):
     try:
         room = establishment.rooms.select_related('category').get(id=data.get('room_id'))
     except (Room.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     assigned_to = None
     if data.get('assigned_to_id'):
         try:
@@ -2002,7 +2014,7 @@ def housekeeping_assignment_collection(request):
     if _room_has_arrival_today(room) and priority == RoomAssignment.Priority.NORMAL:
         priority = RoomAssignment.Priority.HIGH
     if priority not in RoomAssignment.Priority.values:
-        return JsonResponse({'error': 'Priorite affectation invalide.'}, status=400)
+        return JsonResponse({'error': 'Priorité affectation invalide.'}, status=400)
     assignment = RoomAssignment.objects.create(
         establishment=establishment,
         room=room,
@@ -2032,7 +2044,7 @@ def housekeeping_checklist_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2043,7 +2055,7 @@ def housekeeping_checklist_collection(request):
     try:
         room = establishment.rooms.get(id=data.get('room_id'))
     except (Room.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     assignment = None
     if data.get('assignment_id'):
         try:
@@ -2077,7 +2089,7 @@ def housekeeping_template_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2111,7 +2123,7 @@ def housekeeping_photo_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2122,7 +2134,7 @@ def housekeeping_photo_collection(request):
     try:
         room = establishment.rooms.get(id=data.get('room_id'))
     except (Room.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     photo_type = data.get('photo_type') or HousekeepingPhoto.PhotoType.INCIDENT
     if photo_type not in HousekeepingPhoto.PhotoType.values:
         return JsonResponse({'error': 'Type de photo invalide.'}, status=400)
@@ -2153,7 +2165,7 @@ def housekeeping_report_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2179,7 +2191,7 @@ def housekeeping_report_collection(request):
         try:
             room = establishment.rooms.get(id=data.get('room_id'))
         except (Room.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     report_type = data.get('report_type') or HousekeepingFieldReport.ReportType.INCIDENT
     if report_type not in HousekeepingFieldReport.ReportType.values:
         return JsonResponse({'error': 'Type de signalement invalide.'}, status=400)
@@ -2189,7 +2201,7 @@ def housekeeping_report_collection(request):
     try:
         quantity = _money(data.get('quantity') or 0)
     except (InvalidOperation, ValueError):
-        return JsonResponse({'error': 'Quantite invalide.'}, status=400)
+        return JsonResponse({'error': 'Quantité invalide.'}, status=400)
     assignment = None
     if data.get('assignment_id') and room:
         assignment = establishment.room_assignments.filter(id=data.get('assignment_id'), room=room).first()
@@ -2215,7 +2227,7 @@ def housekeeping_offline_sync_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Housekeeping ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2245,7 +2257,7 @@ def reservation_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     if request.method == 'GET':
         reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related(
@@ -2269,12 +2281,12 @@ def reservation_collection(request):
     if not guest_name:
         return JsonResponse({'error': 'Le nom du client est obligatoire.'}, status=400)
     if source not in Reservation.ReservationSource.values:
-        return JsonResponse({'error': 'Source de reservation invalide.'}, status=400)
+        return JsonResponse({'error': 'Source de réservation invalide.'}, status=400)
 
     try:
         room = current_staff.establishment.rooms.get(id=room_id)
     except (Room.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     if room.status not in {Room.RoomStatus.AVAILABLE, Room.RoomStatus.CLEANING}:
         return JsonResponse({'error': 'Cette chambre n est pas disponible.'}, status=409)
 
@@ -2282,11 +2294,11 @@ def reservation_collection(request):
         arrival = date.fromisoformat(arrival_date)
         departure = date.fromisoformat(departure_date)
     except (TypeError, ValueError):
-        return JsonResponse({'error': 'Dates de sejour invalides.'}, status=400)
+        return JsonResponse({'error': 'Dates de séjour invalides.'}, status=400)
     if departure <= arrival:
-        return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+        return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
     if _room_has_overlap(room, arrival, departure):
-        return JsonResponse({'error': 'Cette chambre est deja reservee sur cette periode.'}, status=409)
+        return JsonResponse({'error': 'Cette chambre est déjà réservée sur cette période.'}, status=409)
 
     try:
         deposit = _money(deposit)
@@ -2298,7 +2310,7 @@ def reservation_collection(request):
         discount = _money(discount)
         negotiated_rate = _money(negotiated_rate) if negotiated_rate not in {None, ''} else None
     except (InvalidOperation, ValueError):
-        return JsonResponse({'error': 'Tarif ou reduction invalide.'}, status=400)
+        return JsonResponse({'error': 'Tarif ou réduction invalide.'}, status=400)
 
     guest = Guest.objects.create(
         establishment=current_staff.establishment,
@@ -2342,7 +2354,7 @@ def group_reservation_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     data = _payload(request)
     establishment = current_staff.establishment
@@ -2357,14 +2369,14 @@ def group_reservation_collection(request):
     if not group_name or not contact_name or not room_ids:
         return JsonResponse({'error': 'Nom du groupe, contact et chambres sont obligatoires.'}, status=400)
     if source not in Reservation.ReservationSource.values:
-        return JsonResponse({'error': 'Source de reservation invalide.'}, status=400)
+        return JsonResponse({'error': 'Source de réservation invalide.'}, status=400)
     try:
         arrival = date.fromisoformat(arrival_date)
         departure = date.fromisoformat(departure_date)
     except (TypeError, ValueError):
-        return JsonResponse({'error': 'Dates de sejour invalides.'}, status=400)
+        return JsonResponse({'error': 'Dates de séjour invalides.'}, status=400)
     if departure <= arrival:
-        return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+        return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
     try:
         room_ids = [int(room_id) for room_id in room_ids]
     except (TypeError, ValueError):
@@ -2375,12 +2387,12 @@ def group_reservation_collection(request):
     with transaction.atomic():
         rooms = list(establishment.rooms.select_for_update().select_related('category').filter(id__in=room_ids))
         if len(rooms) != len(room_ids):
-            return JsonResponse({'error': 'Une ou plusieurs chambres n appartiennent pas a cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Une ou plusieurs chambres n appartiennent pas à cet hôtel.'}, status=400)
         unavailable = [room.number for room in rooms if room.status not in {Room.RoomStatus.AVAILABLE, Room.RoomStatus.CLEANING}]
         conflicts = [room.number for room in rooms if _room_has_overlap(room, arrival, departure)]
         if unavailable or conflicts:
             details = ', '.join(unavailable + conflicts)
-            return JsonResponse({'error': f'Chambres indisponibles ou deja reservees: {details}.'}, status=409)
+            return JsonResponse({'error': f'Chambres indisponibles ou déjà reservees : {details}.'}, status=409)
         group = GroupBooking.objects.create(
             establishment=establishment,
             group_name=group_name,
@@ -2416,7 +2428,7 @@ def waiting_list_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2428,7 +2440,7 @@ def waiting_list_collection(request):
         try:
             entry = establishment.waiting_list_entries.get(id=data.get('id'))
         except (WaitingListEntry.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Entree de liste d attente introuvable.'}, status=404)
+            return JsonResponse({'error': 'Entrée de liste d attente introuvable.'}, status=404)
         status = data.get('status')
         if status not in WaitingListEntry.Status.values:
             return JsonResponse({'error': 'Statut de liste d attente invalide.'}, status=400)
@@ -2455,9 +2467,9 @@ def waiting_list_collection(request):
     if not guest_name:
         return JsonResponse({'error': 'Le nom du client est obligatoire.'}, status=400)
     if departure <= arrival:
-        return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+        return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
     if rooms_count < 1:
-        return JsonResponse({'error': 'Le nombre de chambres doit etre positif.'}, status=400)
+        return JsonResponse({'error': 'Le nombre de chambres doit être positif.'}, status=400)
 
     entry = WaitingListEntry.objects.create(
         establishment=establishment,
@@ -2484,7 +2496,7 @@ def reservation_detail(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     reservation = get_object_or_404(
         Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards'),
@@ -2495,7 +2507,7 @@ def reservation_detail(request, reservation_id):
 
     if request.method == 'DELETE':
         if reservation.status == Reservation.ReservationStatus.CHECKED_IN:
-            return JsonResponse({'error': 'Impossible d annuler un sejour deja en check-in.'}, status=409)
+            return JsonResponse({'error': 'Impossible d annuler un séjour déjà en check-in.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CANCELED
         reservation.save(update_fields=['status'])
         return JsonResponse({'reservation': _reservation_payload(reservation)})
@@ -2513,29 +2525,29 @@ def reservation_detail(request, reservation_id):
     deposit = data.get('deposit') if data.get('deposit') is not None else reservation.deposit
     source = data.get('source') or reservation.source
     if source not in Reservation.ReservationSource.values:
-        return JsonResponse({'error': 'Source de reservation invalide.'}, status=400)
+        return JsonResponse({'error': 'Source de réservation invalide.'}, status=400)
 
     try:
         arrival = date.fromisoformat(arrival_date)
         departure = date.fromisoformat(departure_date)
     except (TypeError, ValueError):
-        return JsonResponse({'error': 'Dates de sejour invalides.'}, status=400)
+        return JsonResponse({'error': 'Dates de séjour invalides.'}, status=400)
     if departure <= arrival:
-        return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+        return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
     try:
         room = current_staff.establishment.rooms.get(id=room_id)
     except (Room.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     if room.id != reservation.room_id and room.status not in {Room.RoomStatus.AVAILABLE, Room.RoomStatus.CLEANING}:
         return JsonResponse({'error': 'La nouvelle chambre n est pas disponible.'}, status=409)
     if _room_has_overlap(room, arrival, departure, exclude_id=reservation.id):
-        return JsonResponse({'error': 'Cette chambre est deja reservee sur cette periode.'}, status=409)
+        return JsonResponse({'error': 'Cette chambre est déjà réservée sur cette période.'}, status=409)
     try:
         discount = _money(discount)
         deposit = _money(deposit)
         negotiated_rate = _money(negotiated_rate) if negotiated_rate not in {None, ''} else None
     except (InvalidOperation, ValueError):
-        return JsonResponse({'error': 'Tarif ou reduction invalide.'}, status=400)
+        return JsonResponse({'error': 'Tarif ou réduction invalide.'}, status=400)
     if deposit < 0:
         return JsonResponse({'error': 'Acompte invalide.'}, status=400)
     previous_deposit = reservation.deposit
@@ -2597,7 +2609,7 @@ def reservation_status(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     reservation = get_object_or_404(
         Reservation.objects.select_related('room', 'guest', 'room__category'),
@@ -2609,14 +2621,14 @@ def reservation_status(request, reservation_id):
 
     if action == 'confirm':
         if reservation.status != Reservation.ReservationStatus.PENDING:
-            return JsonResponse({'error': 'Seules les reservations en attente peuvent etre confirmees.'}, status=409)
+            return JsonResponse({'error': 'Seules les réservations en attente peuvent être confirmées.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CONFIRMED
         reservation.save(update_fields=['status'])
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
     if action == 'check_in':
         if reservation.status not in {Reservation.ReservationStatus.CONFIRMED, Reservation.ReservationStatus.PENDING}:
-            return JsonResponse({'error': 'Cette reservation ne peut pas passer en check-in.'}, status=409)
+            return JsonResponse({'error': 'Cette réservation ne peut pas passer en check-in.'}, status=409)
         if reservation.room.status != Room.RoomStatus.AVAILABLE:
             return JsonResponse({'error': 'La chambre n est pas disponible.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CHECKED_IN
@@ -2630,9 +2642,9 @@ def reservation_status(request, reservation_id):
 
     if action == 'check_out':
         if reservation.status != Reservation.ReservationStatus.CHECKED_IN:
-            return JsonResponse({'error': 'Cette reservation n est pas en sejour.'}, status=409)
+            return JsonResponse({'error': 'Cette réservation n est pas en séjour.'}, status=409)
         if _folio_summary(reservation)['balance'] > 0 and current_staff.role != StaffMember.Role.MANAGER:
-            return JsonResponse({'error': 'Le solde doit etre encaisse avant le check-out.'}, status=409)
+            return JsonResponse({'error': 'Le solde doit être encaissé avant le check-out.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CHECKED_OUT
         reservation.room.status = Room.RoomStatus.CLEANING
         reservation.room.housekeeping_status = Room.HousekeepingStatus.DIRTY
@@ -2647,7 +2659,7 @@ def reservation_status(request, reservation_id):
 
     if action == 'no_show':
         if reservation.status not in {Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED}:
-            return JsonResponse({'error': 'Seules les reservations attendues peuvent etre marquees no-show.'}, status=409)
+            return JsonResponse({'error': 'Seules les réservations attendues peuvent être marquees no-show.'}, status=409)
         reservation.status = Reservation.ReservationStatus.NO_SHOW
         reservation.no_show_at = timezone.now()
         reservation.save(update_fields=['status', 'no_show_at'])
@@ -2656,15 +2668,15 @@ def reservation_status(request, reservation_id):
 
     if action == 'extend':
         if reservation.status not in {Reservation.ReservationStatus.CONFIRMED, Reservation.ReservationStatus.CHECKED_IN}:
-            return JsonResponse({'error': 'Cette reservation ne peut pas etre prolongee.'}, status=409)
+            return JsonResponse({'error': 'Cette réservation ne peut pas être prolongee.'}, status=409)
         try:
             new_departure = date.fromisoformat(data.get('departure_date'))
         except (TypeError, ValueError):
-            return JsonResponse({'error': 'Nouvelle date de depart invalide.'}, status=400)
+            return JsonResponse({'error': 'Nouvelle date de départ invalide.'}, status=400)
         if new_departure <= reservation.departure_date:
-            return JsonResponse({'error': 'La prolongation doit etre apres le depart actuel.'}, status=400)
+            return JsonResponse({'error': 'La prolongation doit être après le départ actuel.'}, status=400)
         if _room_has_overlap(reservation.room, reservation.arrival_date, new_departure, exclude_id=reservation.id):
-            return JsonResponse({'error': 'La chambre est deja reservee sur la periode de prolongation.'}, status=409)
+            return JsonResponse({'error': 'La chambre est déjà réservée sur la période de prolongation.'}, status=409)
         reservation.departure_date = new_departure
         reservation.actual_departure_date = None
         reservation.save(update_fields=['departure_date', 'actual_departure_date'])
@@ -2673,15 +2685,15 @@ def reservation_status(request, reservation_id):
 
     if action == 'early_departure':
         if reservation.status != Reservation.ReservationStatus.CHECKED_IN:
-            return JsonResponse({'error': 'Seul un sejour en check-in peut avoir un depart anticipe.'}, status=409)
+            return JsonResponse({'error': 'Seul un séjour en check-in peut avoir un départ anticipé.'}, status=409)
         try:
             actual_departure = date.fromisoformat(data.get('actual_departure_date'))
         except (TypeError, ValueError):
-            return JsonResponse({'error': 'Date de depart anticipe invalide.'}, status=400)
+            return JsonResponse({'error': 'Date de départ anticipé invalide.'}, status=400)
         if actual_departure < reservation.arrival_date or actual_departure > reservation.departure_date:
-            return JsonResponse({'error': 'Le depart anticipe doit rester dans la periode du sejour.'}, status=400)
+            return JsonResponse({'error': 'Le départ anticipé doit rester dans la période du séjour.'}, status=400)
         if _folio_summary(reservation)['balance'] > 0 and current_staff.role != StaffMember.Role.MANAGER:
-            return JsonResponse({'error': 'Le solde doit etre encaisse avant le depart anticipe.'}, status=409)
+            return JsonResponse({'error': 'Le solde doit être encaissé avant le départ anticipé.'}, status=409)
         reservation.actual_departure_date = actual_departure
         reservation.departure_date = actual_departure
         reservation.status = Reservation.ReservationStatus.CHECKED_OUT
@@ -2694,7 +2706,7 @@ def reservation_status(request, reservation_id):
         _auto_assign_checkout_cleaning(current_staff.establishment, reservation.room, request.user)
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
-    return JsonResponse({'error': 'Action reservation invalide.'}, status=400)
+    return JsonResponse({'error': 'Action réservation invalide.'}, status=400)
 
 
 @csrf_exempt
@@ -2704,7 +2716,7 @@ def folio_charge_collection(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     reservation = get_object_or_404(
         Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards'),
@@ -2747,7 +2759,7 @@ def reservation_document_collection(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
     reservation = get_object_or_404(Reservation.objects.select_related('room', 'guest'), id=reservation_id, establishment=current_staff.establishment)
     data = _payload(request)
     document_type = (data.get('document_type') or '').strip()
@@ -2769,7 +2781,7 @@ def reservation_occupant_collection(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
     reservation = get_object_or_404(Reservation.objects.select_related('room', 'guest'), id=reservation_id, establishment=current_staff.establishment)
     data = _payload(request)
     full_name = (data.get('full_name') or '').strip()
@@ -2795,7 +2807,7 @@ def reservation_message_collection(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
     reservation = get_object_or_404(Reservation.objects.select_related('room', 'guest'), id=reservation_id, establishment=current_staff.establishment)
     data = _payload(request)
     message_type = data.get('message_type') or GuestMessage.MessageType.CUSTOM
@@ -2828,7 +2840,7 @@ def key_card_collection(request, reservation_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     reservation = get_object_or_404(
         Reservation.objects.select_related('room', 'guest', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards'),
@@ -2836,7 +2848,7 @@ def key_card_collection(request, reservation_id):
         establishment=current_staff.establishment,
     )
     if reservation.status != Reservation.ReservationStatus.CHECKED_IN:
-        return JsonResponse({'error': 'La carte RFID se cree apres check-in.'}, status=409)
+        return JsonResponse({'error': 'La carte RFID se créé après check-in.'}, status=409)
 
     data = _payload(request)
     card_uid = (data.get('card_uid') or '').strip()
@@ -2865,7 +2877,7 @@ def key_card_disable(request, card_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     card = get_object_or_404(
         KeyCard.objects.select_related('reservation', 'reservation__establishment'),
@@ -2885,7 +2897,7 @@ def reception_today(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
     today = timezone.localdate()
     reservations = current_staff.establishment.reservations.select_related('guest', 'room', 'room__category').prefetch_related(Prefetch('folio_charges', queryset=FolioCharge.objects.select_related('created_by')), 'key_cards', 'documents', 'occupants', 'guest_messages')
     arrivals = reservations.filter(arrival_date=today).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED])
@@ -2893,11 +2905,11 @@ def reception_today(request):
     alerts = []
     for reservation in arrivals:
         if reservation.folio_charges.count() == 0 and reservation.deposit == 0:
-            alerts.append({'reservation_id': reservation.id, 'level': 'normal', 'message': f'Arrivee sans acompte: {reservation.guest.full_name}'})
+            alerts.append({'reservation_id': reservation.id, 'level': 'normal', 'message': f'Arrivée sans acompte : {reservation.guest.full_name}'})
     for reservation in departures:
         balance = _folio_summary(reservation)['balance']
         if balance > 0:
-            alerts.append({'reservation_id': reservation.id, 'level': 'high', 'message': f'Solde ouvert avant depart: {reservation.guest.full_name} ({balance} {reservation.currency})'})
+            alerts.append({'reservation_id': reservation.id, 'level': 'high', 'message': f'Solde ouvert avant départ : {reservation.guest.full_name} ({balance} {reservation.currency})'})
     return JsonResponse({
         'date': today.isoformat(),
         'arrivals': [_reservation_payload(reservation) for reservation in arrivals],
@@ -2913,7 +2925,7 @@ def reception_handover_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
     establishment = current_staff.establishment
     if request.method == 'GET':
         return JsonResponse({'handovers': [_handover_payload(handover) for handover in establishment.reception_handovers.select_related('created_by')[:20]]})
@@ -2939,7 +2951,7 @@ def housekeeping_closure_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'ClotureHousekeeping' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Gouvernante ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Gouvernante ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     is_manager = current_staff.role == StaffMember.Role.MANAGER
@@ -2990,7 +3002,7 @@ def housekeeping_closure_collection(request):
         return JsonResponse(response_data)
 
     if current_staff.role != StaffMember.Role.HOUSEKEEPING:
-        return JsonResponse({'error': 'Seule la Gouvernante peut cloturer son propre service.'}, status=403)
+        return JsonResponse({'error': 'Seule la Gouvernante peut clôturer son propre service.'}, status=403)
 
     data = _payload(request)
     last_closure = establishment.housekeeping_closures.filter(staff=current_staff).order_by('-created_at').first()
@@ -3029,7 +3041,7 @@ def reception_cash_station_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
     establishment = current_staff.establishment
     if request.method == 'GET':
         return JsonResponse({'cash_stations': [_cash_station_payload(station) for station in establishment.reception_cash_stations.select_related('opened_by', 'closed_by')[:30]]})
@@ -3065,7 +3077,7 @@ def channel_manager_sync(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Reception' not in ROLE_MODULES.get(current_staff.role, []) and current_staff.role != StaffMember.Role.MANAGER:
-        return JsonResponse({'error': 'Acces reserve a la Reception ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'POST':
@@ -3082,7 +3094,7 @@ def channel_manager_sync(request):
             available_rooms=establishment.rooms.filter(status=Room.RoomStatus.AVAILABLE).count(),
             external_reservations=external_reservations,
             published_rates=categories,
-            message='Disponibilites et tarifs recalcules localement.',
+            message='Disponibilités et tarifs recalculés localement.',
         )
     else:
         log = establishment.channel_sync_logs.first()
@@ -3103,7 +3115,7 @@ def channel_manager_sync(request):
 
 
 @csrf_exempt
-@require_http_methods(['GET', 'POST'])
+@require_http_methods(['GET', 'POST', 'PATCH'])
 def staff_collection(request):
     current_staff = _current_staff(request)
     if current_staff is None:
@@ -3114,24 +3126,61 @@ def staff_collection(request):
         return JsonResponse({'staff': [_staff_payload(staff) for staff in staff_members]})
 
     if current_staff.role != StaffMember.Role.MANAGER:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur.'}, status=403)
 
     data = _payload(request)
+    if request.method == 'PATCH':
+        # Gestion d'un membre du personnel existant par la Direction : changer de role, desactiver /
+        # reactiver le compte (depart d'un employe) ou definir un nouveau mot de passe.
+        try:
+            member = current_staff.establishment.staff_members.select_related('user').get(id=data.get('staff_id'))
+        except (StaffMember.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Membre du personnel introuvable.'}, status=404)
+        action = data.get('action')
+        if member.id == current_staff.id and action in {'role', 'deactivate'}:
+            return JsonResponse({'error': 'Vous ne pouvez pas modifier votre propre rôle ni désactiver votre propre compte.'}, status=400)
+        member_name = member.user.get_full_name() or member.user.email
+        if action == 'role':
+            role = data.get('role')
+            if role not in StaffMember.Role.values:
+                return JsonResponse({'error': 'Rôle invalide.'}, status=400)
+            member.role = role
+            member.save(update_fields=['role'])
+            summary = f'Rôle modifié : {member_name} -> {member.get_role_display()}'
+        elif action in {'deactivate', 'activate'}:
+            member.is_active = action == 'activate'
+            member.save(update_fields=['is_active'])
+            if not member.is_active:
+                StaffSessionToken.objects.filter(staff=member).delete()
+            summary = ('Compte réactivé : ' if member.is_active else 'Compte désactivé : ') + member_name
+        elif action == 'password':
+            password = data.get('password') or ''
+            if len(password) < 8:
+                return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
+            member.user.set_password(password)
+            member.user.save(update_fields=['password'])
+            StaffSessionToken.objects.filter(staff=member).delete()
+            summary = f'Mot de passe réinitialisé : {member_name}'
+        else:
+            return JsonResponse({'error': 'Action invalide.'}, status=400)
+        _write_audit(current_staff.establishment, request.user, AuditLog.Action.UPDATE, 'StaffMember', summary, member.id, request=request)
+        return JsonResponse({'staff': _staff_payload(member)})
+
     full_name = (data.get('name') or '').strip()
     email = (data.get('email') or '').strip().lower()
     password = data.get('password') or ''
     role = data.get('role')
 
     if role not in StaffMember.Role.values:
-        return JsonResponse({'error': 'Role invalide.'}, status=400)
+        return JsonResponse({'error': 'Rôle invalide.'}, status=400)
     if not full_name:
         return JsonResponse({'error': 'Le nom du personnel est obligatoire.'}, status=400)
     if not email:
         return JsonResponse({'error': "L'email du personnel est obligatoire."}, status=400)
     if len(password) < 8:
-        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caracteres.'}, status=400)
+        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
     if _staff_email_exists(current_staff.establishment, email):
-        return JsonResponse({'error': 'Cet email est deja utilise.'}, status=409)
+        return JsonResponse({'error': 'Cet email est déjà utilisé.'}, status=409)
 
     first_name, _, last_name = full_name.partition(' ')
     user = User.objects.create_user(
@@ -3148,6 +3197,46 @@ def staff_collection(request):
     )
 
     return JsonResponse({'staff': _staff_payload(staff)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET'])
+def daily_orders_report(request):
+    # Rapport journalier imprimable des commandes (Serveur/Barman, Cuisine, Direction).
+    # Les ecrans operationnels POS/Cuisine ne recoivent que les 40 dernieres commandes : un rapport
+    # de journee base sur ces listes serait incomplet des qu'il y a plus de 40 commandes. Cet endpoint
+    # renvoie TOUTES les commandes de la date demandee (date locale de creation), en lecture seule.
+    # scope=pos : toutes les commandes (Restaurant/Bar/Blanchisserie) - reserve aux roles ayant POS.
+    # scope=kitchen : uniquement les commandes Restaurant - reserve aux roles ayant Cuisine.
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    scope = request.GET.get('scope') or 'pos'
+    modules = ROLE_MODULES.get(current_staff.role, [])
+    if scope == 'kitchen':
+        if 'Cuisine' not in modules:
+            return JsonResponse({'error': 'Accès réservé à la Cuisine ou à la Direction.'}, status=403)
+    elif scope == 'pos':
+        if 'POS' not in modules:
+            return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
+    else:
+        return JsonResponse({'error': 'Paramètre scope invalide (pos ou kitchen).'}, status=400)
+    try:
+        report_date = datetime.strptime(request.GET.get('date') or '', '%Y-%m-%d').date()
+    except ValueError:
+        report_date = timezone.localdate()
+    orders = current_staff.establishment.pos_orders.filter(created_at__date=report_date)
+    if scope == 'kitchen':
+        orders = orders.filter(service=PosOrder.Service.RESTAURANT)
+    orders = orders.select_related(
+        'room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user',
+        'assigned_housekeeper', 'assigned_housekeeper__user',
+    ).prefetch_related('items', 'items__product').order_by('created_at')
+    return JsonResponse({
+        'date': report_date.isoformat(),
+        'scope': scope,
+        'orders': [_pos_order_payload(order) for order in orders],
+    })
 
 
 @csrf_exempt
@@ -3175,7 +3264,7 @@ def manager_period_finance(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
     establishment = current_staff.establishment
 
@@ -3403,7 +3492,7 @@ def management_dashboard(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
     establishment = current_staff.establishment
     products = establishment.stock_products.all()
@@ -3448,6 +3537,9 @@ def management_dashboard(request):
             'pos_orders': [_pos_order_payload(order) for order in pos_orders],
             'cash_closures': [_cash_closure_payload(closure) for closure in cash_closures],
             'settings': {
+                'name': establishment.name,
+                'phone': establishment.phone,
+                'email': establishment.email,
                 'tax_rate': float(establishment.tax_rate),
                 'default_currency': establishment.default_currency,
                 'local_currency': establishment.local_currency,
@@ -3469,7 +3561,7 @@ def establishment_settings(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
     data = _payload(request)
     establishment = current_staff.establishment
@@ -3496,6 +3588,20 @@ def establishment_settings(request):
     if 'is_public' in data and current_staff.role == StaffMember.Role.MANAGER:
         establishment.is_public = bool(data.get('is_public'))
     if current_staff.role == StaffMember.Role.MANAGER:
+        # Nom, telephone et e-mail de l'hotel : affiches sur le site public (boutons Appeler,
+        # WhatsApp, e-mail) mais jusqu'ici impossibles a modifier depuis l'application.
+        if 'name' in data:
+            name = (data.get('name') or '').strip()
+            if not name:
+                return JsonResponse({'error': "Le nom de l'hôtel est obligatoire."}, status=400)
+            establishment.name = name[:160]
+        if 'phone' in data:
+            establishment.phone = (data.get('phone') or '').strip()[:40]
+        if 'email' in data:
+            email = (data.get('email') or '').strip().lower()
+            if email and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+                return JsonResponse({'error': 'Adresse e-mail invalide.'}, status=400)
+            establishment.email = email
         if 'city' in data:
             establishment.city = (data.get('city') or '').strip()
         if 'address' in data:
@@ -3517,8 +3623,11 @@ def establishment_settings(request):
             if establishment.longitude is not None and (establishment.longitude < Decimal('-180') or establishment.longitude > Decimal('180')):
                 return JsonResponse({'error': 'Longitude invalide.'}, status=400)
 
-    establishment.save(update_fields=['tax_rate', 'exchange_rate', 'default_currency', 'local_currency', 'is_public', 'city', 'address', 'latitude', 'longitude'])
+    establishment.save(update_fields=['name', 'phone', 'email', 'tax_rate', 'exchange_rate', 'default_currency', 'local_currency', 'is_public', 'city', 'address', 'latitude', 'longitude'])
     return JsonResponse({'settings': {
+        'name': establishment.name,
+        'phone': establishment.phone,
+        'email': establishment.email,
         'tax_rate': float(establishment.tax_rate),
         'exchange_rate': float(establishment.exchange_rate),
         'default_currency': establishment.default_currency,
@@ -3538,7 +3647,7 @@ def cash_closure_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
     data = _payload(request)
     period_label = (data.get('period_label') or timezone.localdate().isoformat()).strip()
@@ -3547,7 +3656,7 @@ def cash_closure_collection(request):
     currency = (data.get('currency') or current_staff.establishment.default_currency).strip().upper()
     journal = (data.get('journal') or '').strip()
     if actual_amount < 0:
-        return JsonResponse({'error': 'Montant reel invalide.'}, status=400)
+        return JsonResponse({'error': 'Montant réel invalide.'}, status=400)
     if len(currency) != 3:
         return JsonResponse({'error': 'Devise invalide.'}, status=400)
 
@@ -3571,7 +3680,7 @@ def pos_order_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     pos_zones = [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
@@ -3618,14 +3727,14 @@ def pos_order_collection(request):
         try:
             table = establishment.pos_tables.get(id=data.get('table_id'))
         except (PosTable.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Table invalide pour cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Table invalide pour cet hôtel.'}, status=400)
 
     assigned_server = None
     if data.get('assigned_server_id'):
         try:
             assigned_server = establishment.staff_members.select_related('user').get(id=data.get('assigned_server_id'), role=StaffMember.Role.SERVER)
         except (StaffMember.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Serveur invalide pour cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Serveur invalide pour cet hôtel.'}, status=400)
     elif current_staff.role == StaffMember.Role.SERVER:
         assigned_server = current_staff
 
@@ -3640,7 +3749,7 @@ def pos_order_collection(request):
                 status=Reservation.ReservationStatus.CHECKED_IN,
             )
         except (Reservation.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Room Charge reserve a un sejour en check-in dans cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Room Charge réservé à un séjour en check-in dans cet hôtel.'}, status=400)
         room = reservation.room
     elif payment_method == PosOrder.PaymentMethod.ROOM_CHARGE:
         return JsonResponse({'error': 'Choisissez une chambre pour le Room Charge.'}, status=400)
@@ -3665,7 +3774,7 @@ def pos_order_collection(request):
         if not product_name:
             return JsonResponse({'error': 'Nom produit obligatoire.'}, status=400)
         if quantity <= 0:
-            return JsonResponse({'error': 'Quantite produit obligatoire.'}, status=400)
+            return JsonResponse({'error': 'Quantité produit obligatoire.'}, status=400)
         if unit_price < 0:
             return JsonResponse({'error': 'Prix produit invalide.'}, status=400)
         if product and not product.is_available:
@@ -3780,7 +3889,7 @@ def pos_order_detail(request, order_id):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     order = get_object_or_404(
@@ -3846,7 +3955,7 @@ def pos_order_detail(request, order_id):
 
     if action == 'refund':
         if order.status not in {PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED}:
-            return JsonResponse({'error': 'Seul un ticket paye ou transfere peut etre rembourse.'}, status=409)
+            return JsonResponse({'error': 'Seul un ticket payé ou transféré peut être rembourse.'}, status=409)
         amount = _money(data.get('amount') or order.total_amount)
         if amount <= 0 or amount > order.total_amount - order.refunded_amount:
             return JsonResponse({'error': 'Montant de remboursement invalide.'}, status=400)
@@ -3893,7 +4002,7 @@ def kitchen_ticket_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Cuisine' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve a la Cuisine ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Cuisine ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
     active_statuses = [PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY]
@@ -3926,7 +4035,7 @@ def kitchen_ticket_collection(request):
     # remise en salle ou en chambre (Servie) reste au Serveur / Room Service.
     kitchen_allowed_status = {PosOrder.Status.PREPARING, PosOrder.Status.READY}
     if status not in kitchen_allowed_status:
-        return JsonResponse({'error': "La Cuisine ne peut faire evoluer une commande que vers 'En preparation' ou 'Prete'."}, status=400)
+        return JsonResponse({'error': "La Cuisine ne peut faire evoluer une commande que vers 'En préparation' ou 'Prête'."}, status=400)
     order.status = status
     if not order.kitchen_printed_at:
         order.kitchen_printed_at = timezone.now()
@@ -3956,7 +4065,7 @@ def housekeeping_delivery_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role != StaffMember.Role.HOUSEKEEPING:
-        return JsonResponse({'error': 'Acces reserve a la Gouvernante.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Gouvernante.'}, status=403)
 
     orders = current_staff.pos_orders_to_deliver.select_related('room', 'reservation', 'table').prefetch_related('items', 'items__product').order_by('-created_at')[:40]
     return JsonResponse({'orders': [_pos_order_payload(order) for order in orders]})
@@ -3969,7 +4078,7 @@ def pos_table_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
     establishment = current_staff.establishment
     if request.method == 'GET':
         return JsonResponse({'tables': [_pos_table_payload(table) for table in establishment.pos_tables.select_related('assigned_server', 'assigned_server__user')]})
@@ -3985,7 +4094,7 @@ def pos_table_collection(request):
         table.save(update_fields=['status', 'area'])
         return JsonResponse({'table': _pos_table_payload(table)})
     if current_staff.role != StaffMember.Role.MANAGER:
-        return JsonResponse({'error': 'La creation des tables est reservee au Manager / Directeur.'}, status=403)
+        return JsonResponse({'error': 'La création des tables est réservée au Manager / Directeur.'}, status=403)
     name = (data.get('name') or '').strip()
     if not name:
         return JsonResponse({'error': 'Nom de table obligatoire.'}, status=400)
@@ -4014,7 +4123,7 @@ def pos_cash_session_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'POS' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Serveur / Barman ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
     establishment = current_staff.establishment
     if request.method == 'GET':
         sessions = establishment.pos_cash_sessions.select_related('server', 'server__user', 'opened_by', 'closed_by')[:30]
@@ -4054,7 +4163,7 @@ def stock_product_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Stocks' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Manager ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager ou au Comptable.'}, status=403)
 
     if request.method == 'GET':
         products = current_staff.establishment.stock_products.all()
@@ -4074,11 +4183,11 @@ def stock_product_collection(request):
     if zone not in StockProduct.Zone.values:
         return JsonResponse({'error': 'Zone de stock invalide.'}, status=400)
     if quantity < 0 or min_threshold < 0 or unit_cost < 0:
-        return JsonResponse({'error': 'Quantites et couts doivent etre positifs.'}, status=400)
+        return JsonResponse({'error': 'Quantités et coûts doivent être positifs.'}, status=400)
     if len(currency) != 3:
         return JsonResponse({'error': 'Devise invalide.'}, status=400)
     if current_staff.establishment.stock_products.filter(name=name, zone=zone).exists():
-        return JsonResponse({'error': 'Ce produit existe deja dans cette zone.'}, status=409)
+        return JsonResponse({'error': 'Ce produit existe déjà dans cette zone.'}, status=409)
 
     product = StockProduct.objects.create(
         establishment=current_staff.establishment,
@@ -4100,20 +4209,20 @@ def stock_movement_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Stocks' not in ROLE_MODULES.get(current_staff.role, []):
-        return JsonResponse({'error': 'Acces reserve au Manager ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager ou au Comptable.'}, status=403)
 
     data = _payload(request)
     try:
         product = current_staff.establishment.stock_products.get(id=data.get('product_id'))
     except (StockProduct.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Produit invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Produit invalide pour cet hôtel.'}, status=400)
     movement_type = data.get('movement_type') or StockMovement.MovementType.IN
     quantity = _money(data.get('quantity'))
     note = (data.get('note') or '').strip()
     if movement_type not in StockMovement.MovementType.values:
         return JsonResponse({'error': 'Type de mouvement invalide.'}, status=400)
     if quantity <= 0:
-        return JsonResponse({'error': 'Quantite obligatoire.'}, status=400)
+        return JsonResponse({'error': 'Quantité obligatoire.'}, status=400)
     if movement_type == StockMovement.MovementType.OUT and product.quantity < quantity:
         return JsonResponse({'error': 'Stock insuffisant.'}, status=409)
 
@@ -4143,7 +4252,7 @@ def maintenance_ticket_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Maintenance' not in ROLE_MODULES.get(current_staff.role, []) and current_staff.role != StaffMember.Role.MANAGER:
-        return JsonResponse({'error': 'Acces reserve a la Maintenance ou a la Direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé à la Maintenance ou à la Direction.'}, status=403)
 
     if request.method == 'GET':
         tickets = current_staff.establishment.maintenance_tickets.select_related('room')
@@ -4155,7 +4264,7 @@ def maintenance_ticket_collection(request):
         # Maintenance ou la Direction peut faire evoluer / cloturer un ticket :
         # signaler et resoudre restent deux responsabilites distinctes.
         if current_staff.role not in {StaffMember.Role.MAINTENANCE, StaffMember.Role.MANAGER}:
-            return JsonResponse({'error': "Seule l'equipe Maintenance ou la Direction peut mettre a jour un incident."}, status=403)
+            return JsonResponse({'error': "Seule l'équipe Maintenance ou la Direction peut mettre à jour un incident."}, status=403)
         try:
             ticket = current_staff.establishment.maintenance_tickets.get(id=data.get('ticket_id'))
         except (MaintenanceTicket.DoesNotExist, ValueError, TypeError):
@@ -4176,11 +4285,11 @@ def maintenance_ticket_collection(request):
         try:
             room = current_staff.establishment.rooms.get(id=data.get('room_id'))
         except (Room.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Chambre invalide pour cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Chambre invalide pour cet hôtel.'}, status=400)
     if not title:
         return JsonResponse({'error': 'Titre incident obligatoire.'}, status=400)
     if priority not in MaintenanceTicket.Priority.values:
-        return JsonResponse({'error': 'Priorite invalide.'}, status=400)
+        return JsonResponse({'error': 'Priorité invalide.'}, status=400)
 
     ticket = MaintenanceTicket.objects.create(
         establishment=current_staff.establishment,
@@ -4237,7 +4346,7 @@ def guest_request_collection(request):
             if current_staff.role in roles
         ]
     if not visible_types:
-        return JsonResponse({'error': 'Acces reserve aux services concernes par les demandes clients.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé aux services concernes par les demandes clients.'}, status=403)
 
     # Au-dela du type de demande, une Gouvernante ne doit voir que celles qui lui
     # sont personnellement assignees (chacun voit ce qui lui appartient) ; seul le
@@ -4324,7 +4433,7 @@ def manager_approval_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.RECEPTIONIST, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve aux operations de reception, finance ou direction.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé aux opérations de réception, finance ou direction.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -4334,14 +4443,14 @@ def manager_approval_collection(request):
     data = _payload(request)
     if request.method == 'PATCH':
         if current_staff.role != StaffMember.Role.MANAGER:
-            return JsonResponse({'error': 'Validation reservee au Manager / Directeur.'}, status=403)
+            return JsonResponse({'error': 'Validation réservée au Manager / Directeur.'}, status=403)
         try:
             approval = establishment.manager_approvals.select_related('reservation', 'reservation__guest', 'reservation__room').get(id=data.get('approval_id'))
         except (ManagerApproval.DoesNotExist, ValueError, TypeError):
             return JsonResponse({'error': 'Demande de validation introuvable.'}, status=404)
         status = data.get('status') or approval.status
         if status not in [ManagerApproval.Status.APPROVED, ManagerApproval.Status.REJECTED]:
-            return JsonResponse({'error': 'Decision manager invalide.'}, status=400)
+            return JsonResponse({'error': 'Décision manager invalide.'}, status=400)
         approval.status = status
         approval.reviewed_by = request.user
         approval.reviewed_note = (data.get('reviewed_note') or '').strip()
@@ -4369,7 +4478,7 @@ def manager_approval_collection(request):
         try:
             reservation = establishment.reservations.select_related('guest', 'room').get(id=data.get('reservation_id'))
         except (Reservation.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Reservation invalide pour cet hotel.'}, status=400)
+            return JsonResponse({'error': 'Réservation invalide pour cet hôtel.'}, status=400)
     amount = _money(data.get('amount'))
     currency = (data.get('currency') or (reservation.currency if reservation else establishment.default_currency)).strip().upper()
     if amount < 0 or len(currency) != 3:
@@ -4408,16 +4517,16 @@ def purchase_request_collection(request):
     data = _payload(request)
     if request.method == 'PATCH':
         if current_staff.role != StaffMember.Role.MANAGER:
-            return JsonResponse({'error': 'Validation reservee au Manager / Directeur.'}, status=403)
+            return JsonResponse({'error': 'Validation réservée au Manager / Directeur.'}, status=403)
         try:
             purchase_request = establishment.purchase_requests.get(id=data.get('request_id'))
         except (PurchaseRequest.DoesNotExist, ValueError, TypeError):
             return JsonResponse({'error': 'Demande d achat introuvable.'}, status=404)
         if purchase_request.status != PurchaseRequest.Status.PENDING:
-            return JsonResponse({'error': 'Cette demande a deja ete traitee.'}, status=400)
+            return JsonResponse({'error': 'Cette demande a déjà été traitée.'}, status=400)
         status = data.get('status')
         if status not in {PurchaseRequest.Status.APPROVED, PurchaseRequest.Status.REJECTED}:
-            return JsonResponse({'error': 'Decision d achat invalide.'}, status=400)
+            return JsonResponse({'error': 'Décision d achat invalide.'}, status=400)
         purchase_request.status = status
         purchase_request.reviewed_by = request.user
         purchase_request.reviewed_note = (data.get('reviewed_note') or '').strip()
@@ -4438,7 +4547,7 @@ def purchase_request_collection(request):
     if not item_name or not reason:
         return JsonResponse({'error': 'Article et motif obligatoires.'}, status=400)
     if quantity <= 0 or estimated_amount < 0 or len(currency) != 3:
-        return JsonResponse({'error': 'Quantite, montant ou devise invalide.'}, status=400)
+        return JsonResponse({'error': 'Quantité, montant ou devise invalide.'}, status=400)
     purchase_request = PurchaseRequest.objects.create(
         establishment=establishment,
         service=service,
@@ -4461,7 +4570,7 @@ def purchase_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -4491,9 +4600,9 @@ def purchase_collection(request):
                     quantity = _money(item.get('quantity'))
                     product_id = int(item.get('product_id'))
                 except (AttributeError, TypeError, ValueError):
-                    return JsonResponse({'error': 'Ligne de reception invalide.'}, status=400)
+                    return JsonResponse({'error': 'Ligne de réception invalide.'}, status=400)
                 if quantity <= 0:
-                    return JsonResponse({'error': 'Les quantites recues doivent etre positives.'}, status=400)
+                    return JsonResponse({'error': 'Les quantités reçues doivent être positives.'}, status=400)
                 received_by_product[product_id] = received_by_product.get(product_id, Decimal('0')) + quantity
             with transaction.atomic():
                 locked_order = establishment.purchase_orders.select_for_update().get(id=order.id)
@@ -4501,7 +4610,7 @@ def purchase_collection(request):
                 for product_id, quantity in received_by_product.items():
                     line = lines.get(product_id)
                     if line is None or line.received_quantity + quantity > line.ordered_quantity:
-                        return JsonResponse({'error': 'La quantite recue depasse la quantite commandee.'}, status=400)
+                        return JsonResponse({'error': 'La quantité reçue depasse la quantité commandee.'}, status=400)
                     line.received_quantity += quantity
                     line.save(update_fields=['received_quantity'])
                     product = StockProduct.objects.select_for_update().get(id=product_id, establishment=establishment)
@@ -4529,9 +4638,9 @@ def purchase_collection(request):
         except (PurchaseOrder.DoesNotExist, StockProduct.DoesNotExist, AttributeError, TypeError, ValueError):
             return JsonResponse({'error': 'Bon ou produit de stock invalide.'}, status=400)
         if order.status in {PurchaseOrder.Status.RECEIVED, PurchaseOrder.Status.CANCELED}:
-            return JsonResponse({'error': 'Ce bon ne peut plus etre modifie.'}, status=400)
+            return JsonResponse({'error': 'Ce bon ne peut plus être modifié.'}, status=400)
         if ordered_quantity <= 0 or unit_cost < 0:
-            return JsonResponse({'error': 'Quantite ou cout unitaire invalide.'}, status=400)
+            return JsonResponse({'error': 'Quantité ou coût unitaire invalide.'}, status=400)
         line, created = PurchaseOrderLine.objects.get_or_create(
             purchase_order=order,
             product=product,
@@ -4549,7 +4658,7 @@ def purchase_collection(request):
         if not name:
             return JsonResponse({'error': 'Nom fournisseur obligatoire.'}, status=400)
         if establishment.suppliers.filter(name=name).exists():
-            return JsonResponse({'error': 'Ce fournisseur existe deja.'}, status=409)
+            return JsonResponse({'error': 'Ce fournisseur existe déjà.'}, status=409)
         supplier = Supplier.objects.create(
             establishment=establishment,
             name=name,
@@ -4564,7 +4673,7 @@ def purchase_collection(request):
     try:
         supplier = establishment.suppliers.get(id=data.get('supplier_id'), is_active=True)
     except (Supplier.DoesNotExist, ValueError, TypeError):
-        return JsonResponse({'error': 'Fournisseur invalide pour cet hotel.'}, status=400)
+        return JsonResponse({'error': 'Fournisseur invalide pour cet hôtel.'}, status=400)
     total_amount = _money(data.get('total_amount'))
     currency = (data.get('currency') or establishment.default_currency).strip().upper()
     if total_amount < 0 or len(currency) != 3:
@@ -4574,7 +4683,7 @@ def purchase_collection(request):
         try:
             expected_date = date.fromisoformat(data.get('expected_date'))
         except (TypeError, ValueError):
-            return JsonResponse({'error': 'Date de reception attendue invalide.'}, status=400)
+            return JsonResponse({'error': 'Date de réception attendue invalide.'}, status=400)
     order = PurchaseOrder.objects.create(
         establishment=establishment,
         supplier=supplier,
@@ -4595,7 +4704,7 @@ def purchase_collection(request):
             return JsonResponse({'error': 'Produit de stock invalide.'}, status=400)
         if ordered_quantity <= 0 or unit_cost < 0:
             order.delete()
-            return JsonResponse({'error': 'Quantite ou cout unitaire invalide.'}, status=400)
+            return JsonResponse({'error': 'Quantité ou coût unitaire invalide.'}, status=400)
         PurchaseOrderLine.objects.create(purchase_order=order, product=product, ordered_quantity=ordered_quantity, unit_cost=unit_cost)
     _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseOrder', f'Bon de commande cree: {order.order_number}', order.id, request=request)
     _notify(establishment, 'Bon de commande cree', f'{supplier.name} - {order.order_number}', Notification.NotificationType.STOCK, Notification.Priority.NORMAL)
@@ -4608,7 +4717,7 @@ def audit_log_collection(request):
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
-        return JsonResponse({'error': 'Acces reserve au Manager / Directeur ou au Comptable.'}, status=403)
+        return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
     logs = current_staff.establishment.audit_logs.select_related('user')[:80]
     return JsonResponse({'logs': [_audit_payload(log) for log in logs]})
@@ -4666,7 +4775,7 @@ def establishment_overview(request, slug):
 def public_establishment_site(request, slug):
     establishment = get_object_or_404(Establishment, slug=slug)
     if not establishment.is_public:
-        return JsonResponse({'error': 'Le site public de cet hotel est desactive.'}, status=404)
+        return JsonResponse({'error': 'Le site public de cet hôtel est désactivé.'}, status=404)
 
     if request.method == 'POST':
         data = _payload(request)
@@ -4684,14 +4793,14 @@ def public_establishment_site(request, slug):
         try:
             category = establishment.room_categories.get(id=category_id)
         except (RoomCategory.DoesNotExist, ValueError, TypeError):
-            return JsonResponse({'error': 'Categorie de chambre invalide.'}, status=400)
+            return JsonResponse({'error': 'Catégorie de chambre invalide.'}, status=400)
         try:
             arrival = date.fromisoformat(arrival_date)
             departure = date.fromisoformat(departure_date)
         except (TypeError, ValueError):
-            return JsonResponse({'error': 'Dates de sejour invalides.'}, status=400)
+            return JsonResponse({'error': 'Dates de séjour invalides.'}, status=400)
         if departure <= arrival:
-            return JsonResponse({'error': 'La date de depart doit etre apres la date d arrivee.'}, status=400)
+            return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
 
         room = None
         for candidate in category.rooms.filter(status=Room.RoomStatus.AVAILABLE):
@@ -4699,7 +4808,7 @@ def public_establishment_site(request, slug):
                 room = candidate
                 break
         if room is None:
-            return JsonResponse({'error': 'Aucune chambre disponible dans cette categorie pour cette periode.'}, status=409)
+            return JsonResponse({'error': 'Aucune chambre disponible dans cette catégorie pour cette période.'}, status=409)
 
         guest = Guest.objects.create(
             establishment=establishment,
@@ -4789,12 +4898,12 @@ def _guest_access_error(establishment, room_number, access_code):
             {
                 'expired': True,
                 'hotel_name': establishment.name,
-                'error': f"Vous n'etes plus dans cette chambre. Merci d'avoir sejourne chez {establishment.name}.",
+                'error': f"Vous n'êtes plus dans cette chambre. Merci d'avoir sejourne chez {establishment.name}.",
             },
             status=410,
         )
     return JsonResponse(
-        {'error': "Acces invalide. Verifiez le numero de chambre et le code remis a la reception."},
+        {'error': "Accès invalide. Vérifiez le numéro de chambre et le code remis à la réception."},
         status=404,
     )
 
@@ -4866,7 +4975,7 @@ def public_room_service(request, slug, room_number, code):
             return JsonResponse({'error': 'Un produit du panier n est plus disponible.'}, status=409)
         quantity = _money(item_data.get('quantity'))
         if quantity <= 0:
-            return JsonResponse({'error': 'Quantite invalide.'}, status=400)
+            return JsonResponse({'error': 'Quantité invalide.'}, status=400)
         if product.quantity < quantity:
             return JsonResponse({'error': f'{product.name} : stock insuffisant.'}, status=409)
         by_zone.setdefault(product.zone, []).append({
@@ -5090,7 +5199,7 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
     if order.status == PosOrder.Status.GUEST_RECEIVED:
         return JsonResponse({'order': _pos_order_payload(order)})
     if order.status != PosOrder.Status.READY:
-        return JsonResponse({'error': "Cette commande n'est pas encore prete a etre confirmee."}, status=409)
+        return JsonResponse({'error': "Cette commande n'est pas encore prête à être confirmée."}, status=409)
 
     with transaction.atomic():
         order.status = PosOrder.Status.GUEST_RECEIVED
@@ -5111,8 +5220,8 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
     if order.assigned_housekeeper:
         _notify(
             establishment,
-            title=f'Commande recue - Chambre {reservation.room.number}',
-            message=f'Le client confirme avoir recu la commande {order.order_number}.',
+            title=f'Commande reçue - Chambre {reservation.room.number}',
+            message=f'Le client confirmé avoir reçu la commande {order.order_number}.',
             notification_type=Notification.NotificationType.RESERVATION,
             priority=Notification.Priority.LOW,
             recipient=order.assigned_housekeeper.user,

@@ -1,0 +1,1246 @@
+import json
+
+from django.test import TestCase
+from django.urls import reverse
+
+from .models import CashClosure, Establishment, FolioCharge, HousekeepingLog, KeyCard, MaintenanceTicket, PosOrder, PosTable, Room, StaffMember, StockProduct
+
+
+class EstablishmentOnboardingTests(TestCase):
+    def register_hotel(self, name, email='manager@hotel.test', is_public=False):
+        return self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({
+                'name': name,
+                'city': 'Kinshasa',
+                'manager_name': 'Alice Manager',
+                'manager_email': email,
+                'password': 'password123',
+                'is_public': is_public,
+            }),
+            content_type='application/json',
+        )
+
+    def test_local_cors_preflight_is_allowed_for_next_frontend(self):
+        response = self.client.options(
+            reverse('register_establishment'),
+            HTTP_ORIGIN='http://localhost:3000',
+        )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response['Access-Control-Allow-Origin'], 'http://localhost:3000')
+        self.assertIn('PATCH', response['Access-Control-Allow-Methods'])
+        self.assertIn('DELETE', response['Access-Control-Allow-Methods'])
+
+    def test_register_establishment_requires_manager_before_creating_hotel(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({'name': 'Jessna Flat'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(Establishment.objects.count(), 0)
+
+    def test_register_establishment_creates_hotel_manager_and_compact_url(self):
+        response = self.register_hotel('Jessna Flat', 'manager@jessna.test')
+
+        self.assertEqual(response.status_code, 201)
+        payload = response.json()
+        self.assertEqual(payload['slug'], 'jessnaflat')
+        self.assertTrue(payload['manager_configured'])
+        self.assertEqual(payload['room_stats']['total'], 0)
+        self.assertEqual(payload['staff']['role'], StaffMember.Role.MANAGER)
+        self.assertEqual(Establishment.objects.count(), 1)
+        self.assertEqual(StaffMember.objects.count(), 1)
+        self.assertEqual(Room.objects.filter(establishment__slug='jessnaflat').count(), 0)
+
+    def test_register_establishment_generates_compact_unique_slug(self):
+        self.register_hotel('Mbu Palace', 'manager1@mbu.test')
+        response = self.register_hotel('Mbu Palace', 'manager2@mbu.test')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['slug'], 'mbupalace2')
+
+    def test_same_manager_email_can_exist_in_different_hotels(self):
+        first = self.register_hotel('Hotel One', 'same-manager@hotel.test')
+        self.client = self.client_class()
+        second = self.register_hotel('Hotel Two', 'same-manager@hotel.test')
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(StaffMember.objects.filter(user__email='same-manager@hotel.test').count(), 2)
+
+        self.client = self.client_class()
+        login_response = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'same-manager@hotel.test',
+                'hotel_slug': 'hoteltwo',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(login_response.status_code, 200)
+        self.assertEqual(login_response.json()['staff']['establishment']['slug'], 'hoteltwo')
+
+    def test_manager_can_login_and_receives_rbac_modules(self):
+        self.register_hotel('Hotel Login', 'alice@login.test')
+        self.client = self.client_class()
+
+        response = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({'email': 'alice@login.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload['staff']['role'], StaffMember.Role.MANAGER)
+        self.assertEqual(payload['staff']['establishment']['slug'], 'hotellogin')
+        self.assertIn('Finance', payload['staff']['modules'])
+
+    def test_manager_can_login_with_name_inside_hotel_admin_url(self):
+        self.register_hotel('Hotel Name Login', 'alice-name@login.test')
+        self.client = self.client_class()
+
+        response = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'Alice Manager',
+                'hotel_slug': 'hotelnamelogin',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['staff']['role'], StaffMember.Role.MANAGER)
+
+    def test_staff_can_login_with_name_inside_hotel_admin_url(self):
+        self.register_hotel('Hotel Staff Login', 'manager@staff-login.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Rebecca Front',
+                'email': 'rebecca@staff-login.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+
+        response = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'Rebecca Front',
+                'hotel_slug': 'hotelstafflogin',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload['staff']['role'], StaffMember.Role.RECEPTIONIST)
+        self.assertIn('Reception', payload['staff']['modules'])
+        self.assertNotIn('Administration', payload['staff']['modules'])
+
+    def test_login_rejects_wrong_password(self):
+        self.register_hotel('Hotel Bad Login', 'manager@bad-login.test')
+        self.client = self.client_class()
+
+        response = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'manager@bad-login.test',
+                'hotel_slug': 'hotelbadlogin',
+                'password': 'bad-password',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()['error'], 'Mot de passe incorrect pour cet utilisateur.')
+
+    def test_login_reports_unknown_user_for_hotel(self):
+        self.register_hotel('Hotel Unknown Manager', 'manager@known.test')
+        self.client = self.client_class()
+
+        response = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'nobody@known.test',
+                'hotel_slug': 'hotelunknownmanager',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()['error'], "Cet utilisateur n'existe pas dans cet hotel.")
+
+    def test_overview_returns_selected_establishment_rooms(self):
+        self.register_hotel('Hotel A', 'manager@a.test')
+        self.client = self.client_class()
+        self.register_hotel('Hotel B', 'manager@b.test')
+
+        response = self.client.get(reverse('establishment_overview', kwargs={'slug': 'hotela'}))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['name'], 'Hotel A')
+        self.assertTrue(response.json()['manager_configured'])
+        self.assertEqual(len(response.json()['rooms']), 0)
+
+    def test_overview_returns_404_for_unknown_hotel_slug(self):
+        response = self.client.get(reverse('establishment_overview', kwargs={'slug': 'unknownhotel'}))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_manager_can_create_staff_member_for_own_establishment(self):
+        self.register_hotel('Hotel Team', 'manager@team.test')
+
+        response = self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Rebecca Front',
+                'email': 'rebecca@team.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        payload = response.json()
+        self.assertEqual(payload['staff']['role'], StaffMember.Role.RECEPTIONIST)
+        self.assertEqual(payload['staff']['establishment']['slug'], 'hotelteam')
+        self.assertIn('Reservations', payload['staff']['modules'])
+        self.assertNotIn('Administration', payload['staff']['modules'])
+
+    def test_same_staff_email_is_allowed_in_different_hotels_but_not_same_hotel(self):
+        self.register_hotel('Hotel Staff One', 'manager@staff-one.test')
+        first_staff = self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Josue Reception',
+                'email': 'josue@hotel.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+        duplicate_same_hotel = self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Josue Duplicate',
+                'email': 'josue@hotel.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+
+        self.client = self.client_class()
+        self.register_hotel('Hotel Staff Two', 'manager@staff-two.test')
+        second_staff = self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Josue Reception',
+                'email': 'josue@hotel.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(first_staff.status_code, 201)
+        self.assertEqual(duplicate_same_hotel.status_code, 409)
+        self.assertEqual(second_staff.status_code, 201)
+        self.assertEqual(StaffMember.objects.filter(user__email='josue@hotel.test').count(), 2)
+
+    def test_staff_list_is_limited_to_logged_in_establishment(self):
+        self.register_hotel('Hotel Alpha', 'manager@alpha.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Alpha Reception',
+                'email': 'reception@alpha.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+
+        self.client = self.client_class()
+        self.register_hotel('Hotel Beta', 'manager@beta.test')
+
+        response = self.client.get(reverse('staff_collection'))
+
+        self.assertEqual(response.status_code, 200)
+        emails = [staff['email'] for staff in response.json()['staff']]
+        self.assertIn('manager@beta.test', emails)
+        self.assertNotIn('reception@alpha.test', emails)
+
+    def test_non_manager_cannot_create_staff_member(self):
+        self.register_hotel('Hotel Roles', 'manager@roles.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Service Bar',
+                'email': 'bar@roles.test',
+                'password': 'password123',
+                'role': StaffMember.Role.SERVER,
+            }),
+            content_type='application/json',
+        )
+
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({'email': 'bar@roles.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        response = self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Unauthorized',
+                'email': 'nope@roles.test',
+                'password': 'password123',
+                'role': StaffMember.Role.ACCOUNTANT,
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_manager_can_create_room_for_own_establishment(self):
+        self.register_hotel('Hotel Rooms', 'manager@rooms.test')
+
+        response = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({
+                'number': '101',
+                'category': 'Standard',
+                'nightly_rate': '90',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['room']['number'], '101')
+        self.assertEqual(Room.objects.filter(establishment__slug='hotelrooms').count(), 1)
+
+    def test_non_manager_cannot_create_room(self):
+        self.register_hotel('Hotel Room Roles', 'manager@room-roles.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Reception Room',
+                'email': 'reception@room-roles.test',
+                'password': 'password123',
+                'role': StaffMember.Role.RECEPTIONIST,
+            }),
+            content_type='application/json',
+        )
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({'email': 'reception@room-roles.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+
+        response = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({
+                'number': '102',
+                'category': 'Standard',
+                'nightly_rate': '90',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_manager_can_update_finance_settings(self):
+        self.register_hotel('Hotel Finance Settings', 'manager@finance-settings.test')
+
+        response = self.client.patch(
+            reverse('establishment_settings'),
+            data=json.dumps({
+                'tax_rate': '18',
+                'exchange_rate': '2850',
+                'default_currency': 'USD',
+                'local_currency': 'CDF',
+                'is_public': True,
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        establishment = Establishment.objects.get(slug='hotelfinancesettings')
+        self.assertEqual(float(establishment.tax_rate), 18.0)
+        self.assertEqual(float(establishment.exchange_rate), 2850.0)
+        self.assertTrue(establishment.is_public)
+
+    def test_manager_can_update_public_location(self):
+        self.register_hotel('Hotel Location', 'manager@location.test', is_public=True)
+
+        response = self.client.patch(
+            reverse('establishment_settings'),
+            data=json.dumps({
+                'city': 'Kinshasa',
+                'address': 'Avenue Test 12, Gombe',
+                'latitude': '-4.325000',
+                'longitude': '15.322200',
+            }),
+            content_type='application/json',
+        )
+        public_response = self.client.get(reverse('public_establishment_site', kwargs={'slug': 'hotellocation'}))
+
+        establishment = Establishment.objects.get(slug='hotellocation')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(establishment.address, 'Avenue Test 12, Gombe')
+        self.assertEqual(float(establishment.latitude), -4.325)
+        self.assertEqual(public_response.json()['address'], 'Avenue Test 12, Gombe')
+        self.assertEqual(public_response.json()['latitude'], -4.325)
+
+    def test_accountant_can_update_tax_exchange_rate_and_close_cash(self):
+        self.register_hotel('Hotel Accountant', 'manager@accountant.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Finance Control',
+                'email': 'finance@accountant.test',
+                'password': 'password123',
+                'role': StaffMember.Role.ACCOUNTANT,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'finance@accountant.test',
+                'hotel_slug': 'hotelaccountant',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        settings_response = self.client.patch(
+            reverse('establishment_settings'),
+            data=json.dumps({
+                'tax_rate': '18',
+                'exchange_rate': '2850',
+                'is_public': True,
+            }),
+            content_type='application/json',
+        )
+        closure_response = self.client.post(
+            reverse('cash_closure_collection'),
+            data=json.dumps({
+                'period_label': '2026-08-20',
+                'theoretical_amount': '100',
+                'actual_amount': '97',
+                'currency': 'USD',
+                'journal': 'Ecart caisse du soir',
+            }),
+            content_type='application/json',
+        )
+
+        establishment = Establishment.objects.get(slug='hotelaccountant')
+        self.assertEqual(settings_response.status_code, 200)
+        self.assertEqual(float(establishment.tax_rate), 18.0)
+        self.assertEqual(float(establishment.exchange_rate), 2850.0)
+        self.assertFalse(establishment.is_public)
+        self.assertEqual(closure_response.status_code, 201)
+        self.assertEqual(CashClosure.objects.get(establishment=establishment).difference_amount, -3)
+
+    def test_manager_can_manage_stock_products_and_movements(self):
+        self.register_hotel('Hotel Stock Manager', 'manager@stock-manager.test')
+        product_response = self.client.post(
+            reverse('stock_product_collection'),
+            data=json.dumps({
+                'name': 'Eau minerale',
+                'zone': 'restaurant',
+                'unit': 'bouteille',
+                'quantity': '10',
+                'min_threshold': '5',
+                'unit_cost': '1.50',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(product_response.status_code, 201)
+        product_id = product_response.json()['product']['id']
+
+        movement_response = self.client.post(
+            reverse('stock_movement_collection'),
+            data=json.dumps({
+                'product_id': product_id,
+                'movement_type': 'out',
+                'quantity': '6',
+                'note': 'Service restaurant',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(movement_response.status_code, 201)
+        self.assertEqual(StockProduct.objects.get(id=product_id).quantity, 4)
+        dashboard = self.client.get(reverse('management_dashboard'))
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertEqual(dashboard.json()['summary']['stock']['critical'], 1)
+
+    def test_manager_can_create_urgent_maintenance_ticket_and_block_room(self):
+        self.register_hotel('Hotel Maintenance Manager', 'manager@maintenance-manager.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '701', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+
+        response = self.client.post(
+            reverse('maintenance_ticket_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'title': 'Climatiseur en panne',
+                'description': 'Intervention urgente demandee.',
+                'priority': 'urgent',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(MaintenanceTicket.objects.count(), 1)
+        self.assertEqual(Room.objects.get(id=room_id).status, 'out_of_service')
+
+        close_response = self.client.patch(
+            reverse('maintenance_ticket_collection'),
+            data=json.dumps({'ticket_id': response.json()['ticket']['id'], 'status': 'resolved'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(close_response.status_code, 200)
+        self.assertEqual(close_response.json()['ticket']['status'], 'resolved')
+
+    def test_housekeeping_can_run_room_cleaning_workflow_and_report_incident(self):
+        self.register_hotel('Hotel Housekeeping Flow', 'manager@hk-flow.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '801', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Grace Housekeeping',
+                'email': 'grace@hk-flow.test',
+                'password': 'password123',
+                'role': StaffMember.Role.HOUSEKEEPING,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'grace@hk-flow.test',
+                'hotel_slug': 'hotelhousekeepingflow',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        mark_dirty = self.client.patch(
+            reverse('room_housekeeping_status', kwargs={'room_id': room_id}),
+            data=json.dumps({'action': 'mark_dirty', 'manual_status': 'Rideau tache', 'note': 'A reprendre avant inspection'}),
+            content_type='application/json',
+        )
+        start = self.client.patch(
+            reverse('room_housekeeping_status', kwargs={'room_id': room_id}),
+            data=json.dumps({'action': 'start_cleaning'}),
+            content_type='application/json',
+        )
+        clean = self.client.patch(
+            reverse('room_housekeeping_status', kwargs={'room_id': room_id}),
+            data=json.dumps({'action': 'mark_clean'}),
+            content_type='application/json',
+        )
+        inspect = self.client.patch(
+            reverse('room_housekeeping_status', kwargs={'room_id': room_id}),
+            data=json.dumps({'action': 'inspect'}),
+            content_type='application/json',
+        )
+        incident = self.client.post(
+            reverse('maintenance_ticket_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'title': 'Ampoule salle de bain',
+                'priority': 'normal',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(mark_dirty.status_code, 200)
+        self.assertEqual(start.json()['room']['housekeeping_status'], 'in_progress')
+        self.assertEqual(clean.json()['room']['housekeeping_status'], 'clean')
+        self.assertEqual(inspect.json()['room']['status'], 'available')
+        self.assertEqual(inspect.json()['room']['housekeeping_status'], 'inspected')
+        self.assertEqual(incident.status_code, 201)
+        self.assertEqual(HousekeepingLog.objects.filter(room_id=room_id).count(), 5)
+        self.assertTrue(HousekeepingLog.objects.filter(room_id=room_id, action='incident').exists())
+
+    def test_housekeeping_role_can_manage_templates_photos_reports_and_sync(self):
+        self.register_hotel('Hotel Housekeeping Extras', 'manager@hk-extra.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '811', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Lina Cleaning',
+                'email': 'lina@hk-extra.test',
+                'password': 'password123',
+                'role': StaffMember.Role.HOUSEKEEPING,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'lina@hk-extra.test',
+                'hotel_slug': 'hotelhousekeepingextras',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        template_response = self.client.post(
+            reverse('housekeeping_template_collection'),
+            data=json.dumps({
+                'room_category_id': self.client.get(reverse('room_collection')).json()['rooms'][0]['category']['id'],
+                'linen_required': True,
+                'bathroom_required': True,
+                'minibar_required': True,
+                'equipment_required': True,
+                'security_required': True,
+                'extra_items': 'rideau, savon',
+            }),
+            content_type='application/json',
+        )
+        assignment_response = self.client.post(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'room_id': room_id, 'priority': 'high', 'note': 'Nettoyage prioritaire'}),
+            content_type='application/json',
+        )
+        photo_response = self.client.post(
+            reverse('housekeeping_photo_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'assignment_id': assignment_response.json()['assignment']['id'],
+                'photo_type': 'before',
+                'file_name': 'before-811.jpg',
+                'note': 'Avant nettoyage',
+            }),
+            content_type='application/json',
+        )
+        report_response = self.client.post(
+            reverse('housekeeping_report_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'assignment_id': assignment_response.json()['assignment']['id'],
+                'report_type': 'linen',
+                'title': 'Linge manquant',
+                'quantity': '2',
+                'note': '2 draps manquants',
+            }),
+            content_type='application/json',
+        )
+        sync_response = self.client.post(
+            reverse('housekeeping_offline_sync_collection'),
+            data=json.dumps({
+                'device_label': 'tablet-01',
+                'payload': {'room_id': room_id, 'status': 'done'},
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(template_response.status_code, 201)
+        self.assertEqual(photo_response.status_code, 201)
+        self.assertEqual(report_response.status_code, 201)
+        self.assertEqual(sync_response.status_code, 201)
+        self.assertEqual(template_response.json()['template']['extra_items'], 'rideau, savon')
+        self.assertEqual(photo_response.json()['photo']['photo_type'], 'before')
+        self.assertEqual(report_response.json()['report']['report_type'], 'linen')
+        self.assertEqual(sync_response.json()['sync']['device_label'], 'tablet-01')
+
+    def test_housekeeping_photo_accepts_data_url_payloads(self):
+        self.register_hotel('Hotel Photo Data URL', 'manager@photo-url.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '812', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Lina Cleaning',
+                'email': 'lina@photo-url.test',
+                'password': 'password123',
+                'role': StaffMember.Role.HOUSEKEEPING,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'lina@photo-url.test',
+                'hotel_slug': 'hotelphotodataurl',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        assignment_response = self.client.post(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'room_id': room_id, 'priority': 'high', 'note': 'Nettoyage avant photo'}),
+            content_type='application/json',
+        )
+        big_data_url = 'data:image/png;base64,' + ('A' * 5000)
+        response = self.client.post(
+            reverse('housekeeping_photo_collection'),
+            data=json.dumps({
+                'room_id': room_id,
+                'assignment_id': assignment_response.json()['assignment']['id'],
+                'photo_type': 'before',
+                'file_name': 'before-812.png',
+                'storage_reference': big_data_url,
+                'note': 'Avant nettoyage',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertIn('data:image/png;base64,', response.json()['photo']['storage_reference'])
+
+    def test_management_dashboard_includes_housekeeping_productivity_summary(self):
+        self.register_hotel('Hotel HK Dashboard', 'manager@hk-dashboard.test')
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '901', 'category': 'Standard', 'nightly_rate': '120', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        assignment_response = self.client.post(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'room_id': room_id, 'priority': 'normal', 'note': 'Nettoyage de routine'}),
+            content_type='application/json',
+        )
+        assignment_id = assignment_response.json()['assignment']['id']
+        assignment = self.client.patch(
+            reverse('housekeeping_assignment_collection'),
+            data=json.dumps({'assignment_id': assignment_id, 'status': 'in_progress'}),
+            content_type='application/json',
+        )
+        self.assertEqual(assignment.status_code, 200)
+
+        dashboard = self.client.get(reverse('management_dashboard'))
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn('housekeeping_productivity', dashboard.json())
+
+    def test_reception_can_create_reservation_and_run_check_in_out(self):
+        self.register_hotel('Hotel Stay', 'manager@stay.test')
+        room_response = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({
+                'number': '201',
+                'category': 'Deluxe',
+                'nightly_rate': '140',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        )
+        room_id = room_response.json()['room']['id']
+
+        response = self.client.post(
+            reverse('reservation_collection'),
+            data=json.dumps({
+                'guest_name': 'Client Test',
+                'guest_phone': '+243000000',
+                'guest_email': 'client@test.com',
+                'room_id': room_id,
+                'arrival_date': '2026-08-20',
+                'departure_date': '2026-08-22',
+                'deposit': '50',
+                'source': 'walk_in',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        reservation_id = response.json()['reservation']['id']
+        self.assertEqual(response.json()['reservation']['status'], 'confirmed')
+
+        check_in = self.client.post(
+            reverse('reservation_status', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({'action': 'check_in'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(check_in.status_code, 200)
+        self.assertEqual(check_in.json()['reservation']['status'], 'checked_in')
+        self.assertEqual(Room.objects.get(id=room_id).status, 'occupied')
+
+        check_out = self.client.post(
+            reverse('reservation_status', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({'action': 'check_out'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(check_out.status_code, 200)
+        self.assertEqual(check_out.json()['reservation']['status'], 'checked_out')
+        room = Room.objects.get(id=room_id)
+        self.assertEqual(room.status, 'cleaning')
+        self.assertEqual(room.housekeeping_status, 'dirty')
+
+    def test_reception_can_manage_folio_and_rfid_card(self):
+        self.register_hotel('Hotel Folio', 'manager@folio.test')
+        room_response = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({
+                'number': '301',
+                'category': 'Suite',
+                'nightly_rate': '200',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        )
+        reservation_response = self.client.post(
+            reverse('reservation_collection'),
+            data=json.dumps({
+                'guest_name': 'Folio Client',
+                'room_id': room_response.json()['room']['id'],
+                'arrival_date': '2026-08-20',
+                'departure_date': '2026-08-22',
+                'deposit': '100',
+            }),
+            content_type='application/json',
+        )
+        reservation_id = reservation_response.json()['reservation']['id']
+
+        folio_response = self.client.post(
+            reverse('folio_charge_collection', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({
+                'service': 'restaurant',
+                'description': 'Diner',
+                'amount': '35',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(folio_response.status_code, 201)
+        self.assertEqual(folio_response.json()['reservation']['folio']['gross_total'], 504.6)
+        self.assertEqual(folio_response.json()['reservation']['folio']['balance'], 404.6)
+
+        self.client.post(
+            reverse('reservation_status', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({'action': 'check_in'}),
+            content_type='application/json',
+        )
+        card_response = self.client.post(
+            reverse('key_card_collection', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({'card_uid': 'CARD-301'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(card_response.status_code, 201)
+        card_id = card_response.json()['card_id']
+        self.assertEqual(KeyCard.objects.get(id=card_id).status, 'active')
+
+        disable_response = self.client.post(reverse('key_card_disable', kwargs={'card_id': card_id}))
+
+        self.assertEqual(disable_response.status_code, 200)
+        self.assertEqual(KeyCard.objects.get(id=card_id).status, 'disabled')
+
+    def test_server_cannot_create_reservation(self):
+        self.register_hotel('Hotel POS Role', 'manager@pos-role.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Server Role',
+                'email': 'server@pos-role.test',
+                'password': 'password123',
+                'role': StaffMember.Role.SERVER,
+            }),
+            content_type='application/json',
+        )
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({'email': 'server@pos-role.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+
+        response = self.client.get(reverse('reservation_collection'))
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_manager_creates_pos_table_and_server_cannot_create_it(self):
+        self.register_hotel('Hotel POS Table RBAC', 'manager@pos-table-rbac.test')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Table Manager',
+                'email': 'manager-table@pos-table-rbac.test',
+                'password': 'password123',
+                'role': StaffMember.Role.MANAGER,
+            }),
+            content_type='application/json',
+        )
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Table Server',
+                'email': 'server-table@pos-table-rbac.test',
+                'password': 'password123',
+                'role': StaffMember.Role.SERVER,
+            }),
+            content_type='application/json',
+        )
+
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'manager-table@pos-table-rbac.test',
+                'hotel_slug': 'hotelpostablerbac',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        manager_response = self.client.post(
+            reverse('pos_table_collection'),
+            data=json.dumps({
+                'name': 'Table 12',
+                'area': 'Restaurant',
+                'seats': '4',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(manager_response.status_code, 201)
+        self.assertEqual(PosTable.objects.filter(name='Table 12').count(), 1)
+
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'server-table@pos-table-rbac.test',
+                'hotel_slug': 'hotelpostablerbac',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        server_response = self.client.post(
+            reverse('pos_table_collection'),
+            data=json.dumps({
+                'name': 'Table 13',
+                'area': 'Restaurant',
+                'seats': '2',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(server_response.status_code, 403)
+        self.assertEqual(PosTable.objects.filter(name='Table 13').count(), 0)
+
+    def test_server_can_create_paid_pos_order_and_stock_is_decremented(self):
+        self.register_hotel('Hotel POS Paid', 'manager@pos-paid.test')
+        product_id = self.client.post(
+            reverse('stock_product_collection'),
+            data=json.dumps({
+                'name': 'Eau minerale',
+                'zone': 'bar',
+                'unit': 'bouteille',
+                'quantity': '10',
+                'min_threshold': '2',
+                'unit_cost': '2.50',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        ).json()['product']['id']
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Bar Cashier',
+                'email': 'bar@pos-paid.test',
+                'password': 'password123',
+                'role': StaffMember.Role.SERVER,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'bar@pos-paid.test',
+                'hotel_slug': 'hotelpospaid',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        response = self.client.post(
+            reverse('pos_order_collection'),
+            data=json.dumps({
+                'service': 'bar',
+                'customer_type': 'external',
+                'payment_method': 'cash',
+                'items': [{'product_id': product_id, 'quantity': '2'}],
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['order']['status'], 'paid')
+        self.assertEqual(response.json()['order']['total_amount'], 5.0)
+        self.assertEqual(StockProduct.objects.get(id=product_id).quantity, 8)
+        self.assertEqual(PosOrder.objects.count(), 1)
+
+    def test_server_can_transfer_pos_order_to_checked_in_room_folio(self):
+        self.register_hotel('Hotel POS Room', 'manager@pos-room.test')
+        product_id = self.client.post(
+            reverse('stock_product_collection'),
+            data=json.dumps({
+                'name': 'Diner complet',
+                'zone': 'restaurant',
+                'unit': 'plat',
+                'quantity': '5',
+                'min_threshold': '1',
+                'unit_cost': '20',
+                'currency': 'USD',
+            }),
+            content_type='application/json',
+        ).json()['product']['id']
+        room_id = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '901', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        reservation_id = self.client.post(
+            reverse('reservation_collection'),
+            data=json.dumps({
+                'guest_name': 'Client Room Charge',
+                'room_id': room_id,
+                'arrival_date': '2026-08-20',
+                'departure_date': '2026-08-22',
+            }),
+            content_type='application/json',
+        ).json()['reservation']['id']
+        self.client.post(
+            reverse('reservation_status', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({'action': 'check_in'}),
+            content_type='application/json',
+        )
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({
+                'name': 'Server Room',
+                'email': 'server@pos-room.test',
+                'password': 'password123',
+                'role': StaffMember.Role.SERVER,
+            }),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({
+                'identifier': 'server@pos-room.test',
+                'hotel_slug': 'hotelposroom',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+
+        response = self.client.post(
+            reverse('pos_order_collection'),
+            data=json.dumps({
+                'service': 'restaurant',
+                'payment_method': 'room_charge',
+                'reservation_id': reservation_id,
+                'items': [{'product_id': product_id, 'quantity': '1'}],
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['order']['status'], 'room_charged')
+        self.assertEqual(response.json()['order']['room']['number'], '901')
+        self.assertEqual(FolioCharge.objects.filter(reservation_id=reservation_id, service='restaurant').count(), 1)
+        self.assertEqual(StockProduct.objects.get(id=product_id).quantity, 4)
+
+    def test_reception_can_update_reservation_and_prevent_overlap(self):
+        self.register_hotel('Hotel Edit Stay', 'manager@edit-stay.test')
+        room_one = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '401', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        room_two = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '402', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        first = self.client.post(
+            reverse('reservation_collection'),
+            data=json.dumps({
+                'guest_name': 'First Client',
+                'room_id': room_one,
+                'arrival_date': '2026-08-20',
+                'departure_date': '2026-08-22',
+            }),
+            content_type='application/json',
+        ).json()['reservation']['id']
+
+        update = self.client.patch(
+            reverse('reservation_detail', kwargs={'reservation_id': first}),
+            data=json.dumps({
+                'guest_name': 'First Client Updated',
+                'room_id': room_two,
+                'arrival_date': '2026-08-21',
+                'departure_date': '2026-08-24',
+                'negotiated_rate': '90',
+                'discount': '10',
+                'deposit': '50',
+                'source': 'phone',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(update.status_code, 200)
+        self.assertEqual(update.json()['reservation']['guest']['name'], 'First Client Updated')
+        self.assertEqual(update.json()['reservation']['room']['number'], '402')
+        self.assertEqual(update.json()['reservation']['nights'], 3)
+        self.assertEqual(update.json()['reservation']['deposit'], 50.0)
+
+        overlap = self.client.post(
+            reverse('reservation_collection'),
+            data=json.dumps({
+                'guest_name': 'Overlap Client',
+                'room_id': room_two,
+                'arrival_date': '2026-08-22',
+                'departure_date': '2026-08-23',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(overlap.status_code, 409)
+
+    def test_changing_checked_in_room_updates_room_planning_statuses(self):
+        self.register_hotel('Hotel Room Move', 'manager@room-move.test')
+        room_one = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '601', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        room_two = self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '602', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        ).json()['room']['id']
+        reservation_id = self.client.post(
+            reverse('reservation_collection'),
+            data=json.dumps({
+                'guest_name': 'Moving Client',
+                'room_id': room_one,
+                'arrival_date': '2026-08-20',
+                'departure_date': '2026-08-22',
+            }),
+            content_type='application/json',
+        ).json()['reservation']['id']
+        self.client.post(
+            reverse('reservation_status', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({'action': 'check_in'}),
+            content_type='application/json',
+        )
+
+        response = self.client.patch(
+            reverse('reservation_detail', kwargs={'reservation_id': reservation_id}),
+            data=json.dumps({
+                'guest_name': 'Moving Client',
+                'room_id': room_two,
+                'arrival_date': '2026-08-20',
+                'departure_date': '2026-08-22',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Room.objects.get(id=room_one).status, 'cleaning')
+        self.assertEqual(Room.objects.get(id=room_one).housekeeping_status, 'dirty')
+        self.assertEqual(Room.objects.get(id=room_two).status, 'occupied')
+
+    def test_channel_manager_sync_creates_local_log(self):
+        self.register_hotel('Hotel Channel', 'manager@channel.test')
+        self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '501', 'category': 'Standard', 'nightly_rate': '100', 'currency': 'USD'}),
+            content_type='application/json',
+        )
+
+        response = self.client.post(reverse('channel_manager_sync'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['sync']['available_rooms'], 1)
+        self.assertEqual(response.json()['sync']['published_rates'], 1)
+        self.assertIsNotNone(response.json()['sync']['last_sync'])
+
+    def test_public_site_requires_public_checkbox(self):
+        self.register_hotel('Private Hotel', 'manager@private.test')
+        response = self.client.get(reverse('public_establishment_site', kwargs={'slug': 'privatehotel'}))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_public_site_returns_hotel_data_when_enabled(self):
+        self.register_hotel('Public Hotel', 'manager@public.test', is_public=True)
+        response = self.client.get(reverse('public_establishment_site', kwargs={'slug': 'publichotel'}))
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload['name'], 'Public Hotel')
+        self.assertEqual(payload['room_stats']['total'], 0)
+        self.assertEqual(len(payload['categories']), 0)
+
+    def test_public_client_can_send_reservation_request(self):
+        self.register_hotel('Public Request Hotel', 'manager@public-request.test', is_public=True)
+        self.client.post(
+            reverse('room_collection'),
+            data=json.dumps({'number': '101', 'category': 'Standard', 'nightly_rate': '90', 'currency': 'USD'}),
+            content_type='application/json',
+        )
+        category_id = Establishment.objects.get(slug='publicrequesthotel').room_categories.get(name='Standard').id
+        self.client = self.client_class()
+
+        response = self.client.post(
+            reverse('public_establishment_site', kwargs={'slug': 'publicrequesthotel'}),
+            data=json.dumps({
+                'guest_name': 'Client Public',
+                'guest_phone': '+243000001',
+                'guest_email': 'client-public@test.com',
+                'category_id': category_id,
+                'arrival_date': '2026-08-21',
+                'departure_date': '2026-08-23',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        reservation = Establishment.objects.get(slug='publicrequesthotel').reservations.get()
+        self.assertEqual(reservation.status, 'pending')
+        self.assertEqual(reservation.source, 'website')
+        self.assertEqual(reservation.room.number, '101')
