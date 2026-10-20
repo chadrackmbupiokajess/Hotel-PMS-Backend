@@ -20,7 +20,7 @@ class LocalCorsMiddleware:
             # navigateur bloque silencieusement cet en-tete personnalise a la preflight CORS (OPTIONS)
             # des que frontend et backend ne sont pas sur la meme origine - aucun appel API du frontend
             # n'aurait alors pu envoyer ce jeton, et le bug qu'il corrige (voir plus bas) serait reste entier.
-            response['Access-Control-Allow-Headers'] = 'Content-Type, X-Requested-With, X-Staff-Token'
+            response['Access-Control-Allow-Headers'] = 'Content-Type, X-Requested-With, X-Staff-Token, X-Platform-Token'
             response['Access-Control-Allow-Credentials'] = 'true'
         return response
 

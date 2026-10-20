@@ -1244,3 +1244,67 @@ class EstablishmentOnboardingTests(TestCase):
         self.assertEqual(reservation.status, 'pending')
         self.assertEqual(reservation.source, 'website')
         self.assertEqual(reservation.room.number, '101')
+
+
+class PlatformConsoleTests(TestCase):
+    """Console du super-administrateur de la plateforme (/plateforme cote frontend)."""
+
+    def setUp(self):
+        from django.contrib.auth.models import User
+        User.objects.create_superuser('plateforme', 'admin@digit.test', 'motdepasse123')
+        self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({
+                'name': 'Hotel Console',
+                'city': 'Goma',
+                'manager_name': 'Bea Manager',
+                'manager_email': 'bea@hotel.test',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        self.client.logout()
+
+    def platform_token(self):
+        response = self.client.post(
+            reverse('platform_login'),
+            data=json.dumps({'identifier': 'plateforme', 'password': 'motdepasse123'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.json()['token']
+
+    def test_platform_requires_superuser_token(self):
+        self.assertEqual(self.client.get(reverse('platform_overview')).status_code, 401)
+        refused = self.client.post(
+            reverse('platform_login'),
+            data=json.dumps({'identifier': 'bea@hotel.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        self.assertIn(refused.status_code, {401, 403})
+
+    def test_platform_lists_hotels_and_updates_location_and_status(self):
+        token = self.platform_token()
+        overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token)
+        self.assertEqual(overview.status_code, 200)
+        data = overview.json()
+        self.assertEqual(data['totals']['hotels'], 1)
+        hotel = data['establishments'][0]
+        self.assertEqual(hotel['city'], 'Goma')
+        self.assertEqual(hotel['manager']['email'], 'bea@hotel.test')
+
+        updated = self.client.patch(
+            reverse('platform_establishment_detail', args=[hotel['slug']]),
+            data=json.dumps({'latitude': -1.6792, 'longitude': 29.2228, 'subscription_status': 'suspended'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertAlmostEqual(updated.json()['establishment']['latitude'], -1.6792, places=4)
+
+        login = self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({'email': 'bea@hotel.test', 'password': 'password123', 'hotel_slug': hotel['slug']}),
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 403)

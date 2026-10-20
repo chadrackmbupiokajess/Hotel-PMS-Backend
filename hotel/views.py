@@ -9,8 +9,9 @@ from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
+from django.core import signing
 from django.db import transaction
-from django.db.models import F, Prefetch, Q, Sum
+from django.db.models import Count, DecimalField, ExpressionWrapper, F, Max, Prefetch, Q, Sum
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
@@ -1337,6 +1338,12 @@ def _cash_closure_payload(closure):
     }
 
 
+# Montant reellement conserve d'un ticket POS : total moins les remboursements partiels deja faits.
+# Un ticket rembourse a 100 % passe au statut REFUNDED (deja exclu des calculs) ; un remboursement
+# partiel laissait le ticket en PAID et son montant etait compte en entier dans la caisse et le CA.
+POS_NET_AMOUNT = ExpressionWrapper(F('total_amount') - F('refunded_amount'), output_field=DecimalField(max_digits=12, decimal_places=2))
+
+
 def _cash_summary(establishment):
     # "Montant theorique" (et donc l'ecart calcule a chaque Cloture de caisse) : ne doit compter que
     # l'argent encaisse DEPUIS LA DERNIERE CLOTURE VALIDEE - comme un vrai tiroir-caisse remis a zero a
@@ -1365,7 +1372,7 @@ def _cash_summary(establishment):
         reception_charges = reception_charges.filter(created_at__gt=since)
 
     pos_by_method = {
-        method: _money(paid_orders.filter(payment_method=method).aggregate(total=Sum('total_amount'))['total'])
+        method: _money(paid_orders.filter(payment_method=method).aggregate(total=Sum(POS_NET_AMOUNT))['total'])
         for method in [
             PosOrder.PaymentMethod.CASH,
             PosOrder.PaymentMethod.CARD,
@@ -1440,7 +1447,7 @@ def _management_summary(establishment):
     # au meme moment).
     pos_realized_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]
     pos_service_totals = {
-        service: _money(establishment.pos_orders.filter(service=service, status__in=pos_realized_statuses).aggregate(total=Sum('total_amount'))['total'])
+        service: _money(establishment.pos_orders.filter(service=service, status__in=pos_realized_statuses).aggregate(total=Sum(POS_NET_AMOUNT))['total'])
         for service in [PosOrder.Service.RESTAURANT, PosOrder.Service.BAR, PosOrder.Service.LAUNDRY]
     }
     payment_total = _money(establishment.reservations.filter(folio_charges__service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('folio_charges__amount'))['total'])
@@ -1503,6 +1510,9 @@ def _current_staff(request):
     # Un compte desactive par la Direction perd immediatement l'acces, meme si une session etait
     # deja ouverte (la connexion refusait deja les comptes inactifs, pas les sessions en cours).
     if not staff.is_active:
+        return None
+    # Un hotel suspendu par l'administrateur de la plateforme perd l'acces a son espace de gestion.
+    if staff.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
         return None
     return staff
 
@@ -1691,6 +1701,8 @@ def login_staff(request):
 
     if not staff.is_active:
         return JsonResponse({'error': 'Ce compte est désactivé.'}, status=403)
+    if staff.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+        return JsonResponse({'error': "L'abonnement de cet hôtel est suspendu. Contactez l'équipe Digit.Hotels."}, status=403)
     if hotel_slug and staff.establishment.slug != hotel_slug:
         return JsonResponse({'error': "Ce compte n'appartient pas à cet hôtel."}, status=403)
 
@@ -2692,7 +2704,13 @@ def reservation_status(request, reservation_id):
             return JsonResponse({'error': 'Date de départ anticipé invalide.'}, status=400)
         if actual_departure < reservation.arrival_date or actual_departure > reservation.departure_date:
             return JsonResponse({'error': 'Le départ anticipé doit rester dans la période du séjour.'}, status=400)
-        if _folio_summary(reservation)['balance'] > 0 and current_staff.role != StaffMember.Role.MANAGER:
+        # Solde calcule sur le sejour RACCOURCI (nuits reellement passees), et non plus sur le sejour
+        # initial complet : sinon un client ayant regle exactement ses nuits restait bloque.
+        initial_departure = reservation.departure_date
+        reservation.departure_date = max(actual_departure, reservation.arrival_date + timedelta(days=1))
+        shortened_balance = _folio_summary(reservation)['balance']
+        reservation.departure_date = initial_departure
+        if shortened_balance > 0 and current_staff.role != StaffMember.Role.MANAGER:
             return JsonResponse({'error': 'Le solde doit être encaissé avant le départ anticipé.'}, status=409)
         reservation.actual_departure_date = actual_departure
         reservation.departure_date = actual_departure
@@ -3337,11 +3355,11 @@ def manager_period_finance(request):
         # encaissees sur le moment (payees en especes/carte), pas les room-charges - une
         # room-charge est une dette ajoutee a la note du client, pas encore de l'argent recu ;
         # elle est comptee plus bas (folio_collected) le jour ou le client regle sa note.
-        for row in paid_orders.values('service').annotate(total=Sum('total_amount')):
+        for row in paid_orders.values('service').annotate(total=Sum(POS_NET_AMOUNT)):
             if row['service'] in ('restaurant', 'bar', 'laundry'):
                 totals[row['service']] = float(row['total'] or 0)
         totals['total'] = totals['restaurant'] + totals['bar'] + totals['laundry']
-        totals['paid_total'] = float(paid_orders.aggregate(total=Sum('total_amount'))['total'] or 0)
+        totals['paid_total'] = float(paid_orders.aggregate(total=Sum(POS_NET_AMOUNT))['total'] or 0)
         totals['room_charged_total'] = float(orders.filter(status__in=[PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]).aggregate(total=Sum('total_amount'))['total'] or 0)
         totals['orders_count'] = orders.count()
         totals['folio_collected'] = _folio_cash_collected(date_from, date_to)
@@ -3370,7 +3388,7 @@ def manager_period_finance(request):
             created_at__date__gte=current_from,
             created_at__date__lte=current_to,
             status=PosOrder.Status.PAID,
-        ).values('created_at', 'total_amount')
+        ).values('created_at', 'total_amount', 'refunded_amount')
     )
     bucket_folio_charges = list(
         FolioCharge.objects.filter(
@@ -3390,7 +3408,7 @@ def manager_period_finance(request):
             created_at = order['created_at']
             order_date = timezone.localtime(created_at).date() if timezone.is_aware(created_at) else created_at.date()
             if bucket_start <= order_date <= bucket_end:
-                bucket_service_total += float(order['total_amount'] or 0)
+                bucket_service_total += float((order['total_amount'] or 0) - (order['refunded_amount'] or 0))
                 bucket_orders_count += 1
         bucket_folio_total = Decimal('0')
         for charge in bucket_folio_charges:
@@ -3468,7 +3486,7 @@ def manager_period_finance(request):
             'description': order.note or (order.table.name if order.table else ''),
             'guest_name': guest.full_name if guest else '',
             'room_number': room.number if room else '',
-            'amount': float(order.total_amount),
+            'amount': float(order.total_amount - order.refunded_amount),
             'currency': order.currency,
         })
     transaction_items.sort(key=lambda item: item['created_at'], reverse=True)
@@ -3651,8 +3669,9 @@ def cash_closure_collection(request):
 
     data = _payload(request)
     period_label = (data.get('period_label') or timezone.localdate().isoformat()).strip()
-    theoretical_amount = _money(data.get('theoretical_amount'))
-    actual_amount = _money(data.get('actual_amount'))
+    # Montant theorique : valeur transmise par l'ecran Finance, ou a defaut recalculee ici (meme source).
+    theoretical_amount = _money(data.get('theoretical_amount')) if data.get('theoretical_amount') not in [None, ''] else _money(_cash_summary(current_staff.establishment)['theoretical_total'])
+    actual_amount = _money(data.get('actual_amount') if data.get('actual_amount') not in [None, ''] else theoretical_amount)
     currency = (data.get('currency') or current_staff.establishment.default_currency).strip().upper()
     journal = (data.get('journal') or '').strip()
     if actual_amount < 0:
@@ -3882,6 +3901,48 @@ def pos_order_collection(request):
     }, status=201)
 
 
+def _order_folio_charges(order):
+    # Lignes de note client creees pour cette commande (positives), reconnues a leur numero de ticket.
+    if not order.reservation_id:
+        return FolioCharge.objects.none()
+    return FolioCharge.objects.filter(
+        reservation_id=order.reservation_id,
+        service=order.service,
+        description__startswith=order.order_number,
+        amount__gt=0,
+    )
+
+
+def _order_stock_applied(order, previous_status):
+    # Le stock d'une commande est deja retire si elle a ete creee depuis la chambre (retrait a la
+    # creation) ou si elle etait deja payee / transferee sur chambre / recue par le client.
+    return order.placed_by_guest or previous_status in {PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED}
+
+
+def _apply_order_stock(order, user, direction):
+    # direction = -1 : sortie de stock (vente) ; +1 : retour en stock (annulation).
+    for item in order.items.select_related('product'):
+        product = item.product
+        if not product:
+            continue
+        if direction < 0:
+            product.quantity -= item.quantity
+            if product.quantity <= 0:
+                product.is_available = False
+        else:
+            product.quantity += item.quantity
+            if product.quantity > 0:
+                product.is_available = True
+        product.save(update_fields=['quantity', 'is_available'])
+        StockMovement.objects.create(
+            product=product,
+            movement_type=StockMovement.MovementType.OUT if direction < 0 else StockMovement.MovementType.IN,
+            quantity=item.quantity,
+            note=f"{'Ticket' if direction < 0 else 'Annulation ticket'} {order.order_number}",
+            created_by=user,
+        )
+
+
 @csrf_exempt
 @require_http_methods(['PATCH'])
 def pos_order_detail(request, order_id):
@@ -3908,6 +3969,28 @@ def pos_order_detail(request, order_id):
         status = data.get('status')
         if status not in PosOrder.Status.values:
             return JsonResponse({'error': 'Statut POS invalide.'}, status=400)
+        previous_status = order.status
+        if status in {PosOrder.Status.VOID, PosOrder.Status.REFUNDED}:
+            return JsonResponse({'error': "Utilisez les actions Annuler ou Rembourser."}, status=400)
+        settled_statuses = {PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED}
+        if status in settled_statuses and previous_status in open_statuses:
+            # Ticket enregistre "non paye" puis regle : le stock et la note client n'avaient jamais
+            # ete mis a jour (ils ne l'etaient qu'a la creation d'un ticket deja paye).
+            with transaction.atomic():
+                if not _order_stock_applied(order, previous_status):
+                    _apply_order_stock(order, request.user, -1)
+                if order.reservation_id and order.payment_method == PosOrder.PaymentMethod.ROOM_CHARGE and not _order_folio_charges(order).exists():
+                    description = ', '.join(f'{item.product_name} x{item.quantity}' for item in order.items.all())
+                    FolioCharge.objects.create(
+                        reservation=order.reservation,
+                        service=order.service,
+                        description=f'{order.order_number} - {description}'[:180],
+                        amount=order.total_amount,
+                        currency=order.currency,
+                        created_by=request.user,
+                    )
+                if status == PosOrder.Status.PAID and order.payment_method == PosOrder.PaymentMethod.ROOM_CHARGE:
+                    status = PosOrder.Status.ROOM_CHARGED
         order.status = status
         if status in {PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING} and not order.kitchen_printed_at:
             order.kitchen_printed_at = timezone.now()
@@ -3962,6 +4045,16 @@ def pos_order_detail(request, order_id):
         order.refunded_amount += amount
         order.status = PosOrder.Status.REFUNDED if order.refunded_amount >= order.total_amount else order.status
         order.save(update_fields=['refunded_amount', 'status'])
+        if order.reservation_id and order.payment_method == PosOrder.PaymentMethod.ROOM_CHARGE:
+            # Ticket transfere sur la note du client : le remboursement diminue sa note.
+            FolioCharge.objects.create(
+                reservation=order.reservation,
+                service=order.service,
+                description=f'{order.order_number} - remboursement'[:180],
+                amount=-amount,
+                currency=order.currency,
+                created_by=request.user,
+            )
         _write_audit(establishment, request.user, AuditLog.Action.PAYMENT, 'PosOrder', f'Remboursement POS {order.order_number}: {amount} {order.currency}', order.id, request=request)
         return JsonResponse({'order': _pos_order_payload(order)})
 
@@ -3979,11 +4072,20 @@ def pos_order_detail(request, order_id):
             order.manager_approval = approval
             order.save(update_fields=['manager_approval'])
             return JsonResponse({'order': _pos_order_payload(order), 'approval_required': True})
-        order.status = PosOrder.Status.VOID
-        if order.table:
-            order.table.status = PosTable.Status.FREE
-            order.table.save(update_fields=['status'])
-        order.save(update_fields=['status'])
+        if order.status == PosOrder.Status.VOID:
+            return JsonResponse({'order': _pos_order_payload(order)})
+        previous_status = order.status
+        with transaction.atomic():
+            # Les produits reviennent en stock s'ils avaient ete retires, et la consommation est
+            # retiree de la note du client si elle y avait ete ajoutee.
+            if _order_stock_applied(order, previous_status) and previous_status != PosOrder.Status.REFUNDED:
+                _apply_order_stock(order, request.user, +1)
+            _order_folio_charges(order).delete()
+            order.status = PosOrder.Status.VOID
+            if order.table:
+                order.table.status = PosTable.Status.FREE
+                order.table.save(update_fields=['status'])
+            order.save(update_fields=['status'])
         _write_audit(establishment, request.user, AuditLog.Action.CANCEL, 'PosOrder', f'Ticket annule: {order.order_number}', order.id, request=request)
         return JsonResponse({'order': _pos_order_payload(order)})
 
@@ -4240,7 +4342,10 @@ def stock_movement_collection(request):
             product.quantity -= quantity
         else:
             product.quantity = quantity
-        product.save(update_fields=['quantity'])
+        # Un produit tombe a 0 etait marque "en rupture" par le POS, mais un reapprovisionnement ne le
+        # remettait jamais en vente : la disponibilite suit desormais la quantite.
+        product.is_available = product.quantity > 0
+        product.save(update_fields=['quantity', 'is_available'])
 
     return JsonResponse({'product': _stock_product_payload(product), 'movement': _stock_movement_payload(movement)}, status=201)
 
@@ -4615,7 +4720,8 @@ def purchase_collection(request):
                     line.save(update_fields=['received_quantity'])
                     product = StockProduct.objects.select_for_update().get(id=product_id, establishment=establishment)
                     product.quantity = F('quantity') + quantity
-                    product.save(update_fields=['quantity'])
+                    product.is_available = True
+                    product.save(update_fields=['quantity', 'is_available'])
                     StockMovement.objects.create(product=product, movement_type=StockMovement.MovementType.IN, quantity=quantity, note=f'Reception {locked_order.order_number}', created_by=request.user)
                 all_received = all(line.received_quantity >= line.ordered_quantity for line in locked_order.lines.all())
                 locked_order.status = PurchaseOrder.Status.RECEIVED if all_received else PurchaseOrder.Status.PARTIALLY_RECEIVED
@@ -4650,6 +4756,7 @@ def purchase_collection(request):
             line.ordered_quantity += ordered_quantity
             line.unit_cost = unit_cost
             line.save(update_fields=['ordered_quantity', 'unit_cost'])
+        _sync_purchase_order_total(order)
         _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'PurchaseOrder', f'Ligne ajoutee au bon {order.order_number}: {product.name}', order.id, request=request)
         return JsonResponse({'purchase_order': _purchase_order_payload(order)})
 
@@ -4706,9 +4813,19 @@ def purchase_collection(request):
             order.delete()
             return JsonResponse({'error': 'Quantité ou coût unitaire invalide.'}, status=400)
         PurchaseOrderLine.objects.create(purchase_order=order, product=product, ordered_quantity=ordered_quantity, unit_cost=unit_cost)
+    _sync_purchase_order_total(order)
     _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseOrder', f'Bon de commande cree: {order.order_number}', order.id, request=request)
     _notify(establishment, 'Bon de commande cree', f'{supplier.name} - {order.order_number}', Notification.NotificationType.STOCK, Notification.Priority.NORMAL)
     return JsonResponse({'purchase_order': _purchase_order_payload(order)}, status=201)
+
+
+def _sync_purchase_order_total(order):
+    # Le montant d'un bon de commande suit ses lignes (quantite x cout unitaire) des qu'il en a :
+    # auparavant il restait fige sur le "montant estime" saisi a la creation, meme apres ajout de lignes.
+    lines_total = sum((line.ordered_quantity * line.unit_cost for line in order.lines.all()), Decimal('0'))
+    if lines_total > 0 and lines_total != order.total_amount:
+        order.total_amount = _money(lines_total)
+        order.save(update_fields=['total_amount'])
 
 
 @require_http_methods(['GET'])
@@ -4774,7 +4891,7 @@ def establishment_overview(request, slug):
 @require_http_methods(['GET', 'POST'])
 def public_establishment_site(request, slug):
     establishment = get_object_or_404(Establishment, slug=slug)
-    if not establishment.is_public:
+    if not establishment.is_public or establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
         return JsonResponse({'error': 'Le site public de cet hôtel est désactivé.'}, status=404)
 
     if request.method == 'POST':
@@ -4932,9 +5049,9 @@ def public_room_service(request, slug, room_number, code):
 
     if request.method == 'GET':
         orders = reservation.pos_orders.filter(placed_by_guest=True).select_related('assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product').order_by('-created_at')[:20]
-        guest_orders_total = reservation.pos_orders.filter(placed_by_guest=True).aggregate(
-            total=Sum('total_amount'),
-        )['total'] or Decimal('0')
+        guest_orders_total = reservation.pos_orders.filter(placed_by_guest=True).exclude(
+            status__in=[PosOrder.Status.VOID, PosOrder.Status.REFUNDED],
+        ).aggregate(total=Sum(POS_NET_AMOUNT))['total'] or Decimal('0')
         folio = _folio_summary(reservation)
         stay = {
             'arrival_date': reservation.arrival_date.isoformat(),
@@ -5204,18 +5321,18 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
     with transaction.atomic():
         order.status = PosOrder.Status.GUEST_RECEIVED
         order.save(update_fields=['status'])
-        # Meme mecanisme que `pos_order_collection` pour une commande room-charge creee par le personnel
-        # (voir docstring ci-dessus) : une ligne FolioCharge equivalente, ajoutee au moment ou l'on sait
-        # que la commande a bien ete livree et consommee (jamais avant, pour ne jamais facturer une
-        # commande finalement non livree).
-        description = ', '.join(f'{item.product_name} x{item.quantity}' for item in order.items.all())
-        FolioCharge.objects.create(
-            reservation=reservation,
-            service=order.service,
-            description=f'{order.order_number} - {description}'[:180],
-            amount=order.total_amount,
-            currency=order.currency,
-        )
+        # La commande est deja ajoutee a la note du client des sa creation (public_room_service).
+        # On ne la facture ici que si cette ligne n'existe pas (anciennes commandes) : sinon le
+        # client etait facture DEUX fois pour la meme commande.
+        if not _order_folio_charges(order).exists():
+            description = ', '.join(f'{item.product_name} x{item.quantity}' for item in order.items.all())
+            FolioCharge.objects.create(
+                reservation=reservation,
+                service=order.service,
+                description=f'{order.order_number} - {description}'[:180],
+                amount=order.total_amount,
+                currency=order.currency,
+            )
 
     if order.assigned_housekeeper:
         _notify(
@@ -5236,3 +5353,212 @@ def public_room_service_order_ack(request, slug, room_number, code, order_id):
         request=request,
     )
     return JsonResponse({'order': _pos_order_payload(order)})
+
+
+
+# ---------------------------------------------------------------------------
+# Console de la plateforme (super-administrateur du SaaS)
+# ---------------------------------------------------------------------------
+# Acces reserve aux comptes Django `is_superuser` (crees avec `python manage.py createsuperuser`).
+# L'identite circule dans l'en-tete `X-Platform-Token` : un jeton signe (django.core.signing, sans
+# table ni migration) valable PLATFORM_TOKEN_MAX_AGE secondes. Il ne touche jamais la session ni le
+# jeton `X-Staff-Token` du personnel des hotels : les deux espaces restent totalement separes.
+
+PLATFORM_TOKEN_SALT = 'digit-hotels.platform'
+PLATFORM_TOKEN_MAX_AGE = 12 * 60 * 60
+
+
+def _platform_user(request):
+    token = request.headers.get('X-Platform-Token') or ''
+    if not token:
+        return None
+    try:
+        data = signing.loads(token, salt=PLATFORM_TOKEN_SALT, max_age=PLATFORM_TOKEN_MAX_AGE)
+    except signing.BadSignature:
+        return None
+    user = User.objects.filter(id=data.get('uid'), is_active=True, is_superuser=True).first()
+    return user
+
+
+def _platform_user_payload(user):
+    return {
+        'name': user.get_full_name() or user.username,
+        'username': user.username,
+        'email': user.email,
+    }
+
+
+def _platform_establishment_payload(establishment, today):
+    rooms = _room_stats(establishment)
+    reservations = establishment.reservations.select_related('room', 'room__category').prefetch_related('folio_charges')
+    accommodation_total = Decimal('0')
+    for reservation in reservations.filter(status__in=[Reservation.ReservationStatus.CHECKED_IN, Reservation.ReservationStatus.CHECKED_OUT]):
+        accommodation_total += Decimal(str(_folio_summary(reservation)['accommodation_total']))
+    pos_total = _money(
+        establishment.pos_orders.filter(
+            status__in=[PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED],
+        ).aggregate(total=Sum(POS_NET_AMOUNT))['total']
+    )
+    staff = establishment.staff_members.select_related('user')
+    manager = staff.filter(role=StaffMember.Role.MANAGER).order_by('created_at').first()
+    last_activity = establishment.audit_logs.aggregate(last=Max('created_at'))['last']
+    return {
+        'id': establishment.id,
+        'name': establishment.name,
+        'slug': establishment.slug,
+        'city': establishment.city,
+        'address': establishment.address,
+        'latitude': float(establishment.latitude) if establishment.latitude is not None else None,
+        'longitude': float(establishment.longitude) if establishment.longitude is not None else None,
+        'phone': establishment.phone,
+        'email': establishment.email,
+        'is_public': establishment.is_public,
+        'subscription_status': establishment.subscription_status,
+        'subscription_label': establishment.get_subscription_status_display(),
+        'currency': establishment.default_currency,
+        'created_at': establishment.created_at.isoformat(),
+        'last_activity': last_activity.isoformat() if last_activity else None,
+        'rooms': rooms,
+        'staff': {
+            'total': staff.count(),
+            'active': staff.filter(is_active=True).count(),
+        },
+        'manager': {
+            'name': manager.user.get_full_name() or manager.user.username,
+            'email': manager.user.email,
+        } if manager else None,
+        'reservations': {
+            'total': reservations.count(),
+            'in_house': reservations.filter(status=Reservation.ReservationStatus.CHECKED_IN).count(),
+            'arrivals_today': reservations.filter(
+                arrival_date=today,
+                status__in=[Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED],
+            ).count(),
+            'upcoming': reservations.filter(
+                arrival_date__gte=today,
+                status__in=[Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED],
+            ).count(),
+        },
+        'revenue': {
+            'accommodation': float(_money(accommodation_total)),
+            'pos': float(pos_total),
+            'total': float(_money(accommodation_total) + pos_total),
+        },
+    }
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def platform_login(request):
+    data = _payload(request)
+    identifier = (data.get('identifier') or data.get('username') or '').strip()
+    password = data.get('password') or ''
+    if not identifier or not password:
+        return JsonResponse({'error': "Saisissez l'identifiant et le mot de passe."}, status=400)
+    user = authenticate(request, username=identifier, password=password)
+    if user is None and '@' in identifier:
+        candidate = User.objects.filter(email__iexact=identifier, is_superuser=True, is_active=True).first()
+        if candidate and candidate.check_password(password):
+            user = candidate
+    if user is None:
+        return JsonResponse({'error': 'Identifiant ou mot de passe incorrect.'}, status=401)
+    if not user.is_superuser or not user.is_active:
+        return JsonResponse({'error': "Ce compte n'a pas accès à la console de la plateforme."}, status=403)
+    token = signing.dumps({'uid': user.id}, salt=PLATFORM_TOKEN_SALT)
+    return JsonResponse({'token': token, 'user': _platform_user_payload(user), 'expires_in': PLATFORM_TOKEN_MAX_AGE})
+
+
+@require_http_methods(['GET'])
+def platform_overview(request):
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
+    today = timezone.localdate()
+    establishments = [_platform_establishment_payload(item, today) for item in Establishment.objects.order_by('-created_at')]
+    revenue_by_currency = {}
+    for item in establishments:
+        revenue_by_currency[item['currency']] = round(revenue_by_currency.get(item['currency'], 0) + item['revenue']['total'], 2)
+    total_rooms = sum(item['rooms']['total'] for item in establishments)
+    occupied_rooms = sum(item['rooms']['occupied'] for item in establishments)
+    month_start = today.replace(day=1)
+    totals = {
+        'hotels': len(establishments),
+        'active': sum(1 for item in establishments if item['subscription_status'] == Establishment.SubscriptionStatus.ACTIVE),
+        'trial': sum(1 for item in establishments if item['subscription_status'] == Establishment.SubscriptionStatus.TRIAL),
+        'suspended': sum(1 for item in establishments if item['subscription_status'] == Establishment.SubscriptionStatus.SUSPENDED),
+        'public': sum(1 for item in establishments if item['is_public']),
+        'located': sum(1 for item in establishments if item['latitude'] is not None and item['longitude'] is not None),
+        'new_this_month': Establishment.objects.filter(created_at__date__gte=month_start).count(),
+        'rooms': total_rooms,
+        'occupied_rooms': occupied_rooms,
+        'occupancy_rate': round(occupied_rooms / total_rooms * 100) if total_rooms else 0,
+        'staff': sum(item['staff']['active'] for item in establishments),
+        'in_house': sum(item['reservations']['in_house'] for item in establishments),
+        'arrivals_today': sum(item['reservations']['arrivals_today'] for item in establishments),
+        'revenue_by_currency': revenue_by_currency,
+    }
+    cities = (
+        Establishment.objects.exclude(city='').values('city').annotate(total=Count('id')).order_by('-total', 'city')
+    )
+    return JsonResponse({
+        'user': _platform_user_payload(user),
+        'generated_at': timezone.now().isoformat(),
+        'totals': totals,
+        'cities': [{'city': row['city'], 'total': row['total']} for row in cities],
+        'establishments': establishments,
+    })
+
+
+@csrf_exempt
+@require_http_methods(['PATCH'])
+def platform_establishment_detail(request, slug):
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
+    establishment = get_object_or_404(Establishment, slug=slug)
+    data = _payload(request)
+    changes = {}
+    if 'subscription_status' in data:
+        status = data.get('subscription_status')
+        if status not in Establishment.SubscriptionStatus.values:
+            return JsonResponse({'error': "Statut d'abonnement inconnu."}, status=400)
+        changes['subscription_status'] = [establishment.subscription_status, status]
+        establishment.subscription_status = status
+    if 'is_public' in data:
+        changes['is_public'] = [establishment.is_public, bool(data.get('is_public'))]
+        establishment.is_public = bool(data.get('is_public'))
+    if 'city' in data:
+        establishment.city = (data.get('city') or '').strip()[:120]
+        changes['city'] = establishment.city
+    if 'address' in data:
+        establishment.address = (data.get('address') or '').strip()[:240]
+        changes['address'] = establishment.address
+    if 'latitude' in data or 'longitude' in data:
+        latitude = data.get('latitude')
+        longitude = data.get('longitude')
+        try:
+            latitude = _coordinate(latitude) if latitude not in [None, ''] else None
+            longitude = _coordinate(longitude) if longitude not in [None, ''] else None
+        except ValueError:
+            return JsonResponse({'error': 'Coordonnées invalides.'}, status=400)
+        if (latitude is None) != (longitude is None):
+            return JsonResponse({'error': 'Indiquez la latitude et la longitude ensemble.'}, status=400)
+        if latitude is not None and not (Decimal('-90') <= latitude <= Decimal('90') and Decimal('-180') <= longitude <= Decimal('180')):
+            return JsonResponse({'error': 'Coordonnées hors limites.'}, status=400)
+        establishment.latitude = latitude
+        establishment.longitude = longitude
+        changes['position'] = [str(latitude) if latitude is not None else None, str(longitude) if longitude is not None else None]
+    if not changes:
+        return JsonResponse({'error': 'Aucune modification reçue.'}, status=400)
+    establishment.save()
+    _write_audit(
+        establishment,
+        user,
+        AuditLog.Action.UPDATE,
+        'Establishment',
+        'Modification par la console de la plateforme',
+        establishment.id,
+        new_value={key: value for key, value in changes.items()},
+        request=request,
+    )
+    return JsonResponse({'establishment': _platform_establishment_payload(establishment, timezone.localdate())})
