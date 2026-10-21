@@ -163,7 +163,7 @@ class EstablishmentOnboardingTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()['error'], 'Mot de passe incorrect pour cet utilisateur.')
+        self.assertEqual(response.json()['error'], "Nom d'utilisateur ou mot de passe incorrect.")
 
     def test_login_reports_unknown_user_for_hotel(self):
         self.register_hotel('Hotel Unknown Manager', 'manager@known.test')
@@ -180,7 +180,7 @@ class EstablishmentOnboardingTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()['error'], "Cet utilisateur n'existe pas dans cet hôtel.")
+        self.assertEqual(response.json()['error'], "Nom d'utilisateur ou mot de passe incorrect.")
 
     def test_overview_returns_selected_establishment_rooms(self):
         self.register_hotel('Hotel A', 'manager@a.test')
@@ -1503,3 +1503,12 @@ class CommonLoginPageTests(TestCase):
     def test_wrong_password_is_refused(self):
         self.register('Hotel Mdp', 'mdp@hotel.test')
         self.assertEqual(self.login(identifier='mdp@hotel.test', password='mauvais123').status_code, 401)
+
+    def test_unknown_user_and_wrong_password_give_the_same_message(self):
+        self.register('Hotel Message', 'msg@hotel.test')
+        wrong_password = self.login(identifier='msg@hotel.test', password='mauvais123', hotel_slug='hotelmessage')
+        unknown_user = self.login(identifier='personne@hotel.test', password='password123', hotel_slug='hotelmessage')
+        self.assertEqual(wrong_password.status_code, 401)
+        self.assertEqual(unknown_user.status_code, 401)
+        self.assertEqual(wrong_password.json()['error'], "Nom d'utilisateur ou mot de passe incorrect.")
+        self.assertEqual(unknown_user.json()['error'], wrong_password.json()['error'])

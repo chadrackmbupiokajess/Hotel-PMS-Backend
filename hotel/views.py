@@ -1700,6 +1700,9 @@ def create_establishment_manager(request, slug):
     return JsonResponse({'staff': _staff_payload(staff), 'token': token}, status=201)
 
 
+LOGIN_ERROR_MESSAGE = "Nom d'utilisateur ou mot de passe incorrect."
+
+
 @csrf_exempt
 @require_http_methods(['POST'])
 def login_staff(request):
@@ -1719,10 +1722,10 @@ def login_staff(request):
             if identifier in {full_name, staff_match.user.email.lower(), staff_match.user.username.lower()}:
                 matched_staff = staff_match
                 break
-        if matched_staff is None:
-            return JsonResponse({'error': "Cet utilisateur n'existe pas dans cet hôtel."}, status=401)
-        if not matched_staff.user.check_password(password):
-            return JsonResponse({'error': 'Mot de passe incorrect pour cet utilisateur.'}, status=401)
+        # Meme message que l'utilisateur soit inconnu ou que le mot de passe soit faux : ne jamais
+        # indiquer a un tiers lequel des deux est errone.
+        if matched_staff is None or not matched_staff.user.check_password(password):
+            return JsonResponse({'error': LOGIN_ERROR_MESSAGE}, status=401)
         user = matched_staff.user
     else:
         user = authenticate(request, username=identifier, password=password)
@@ -1743,12 +1746,12 @@ def login_staff(request):
                 }, status=409)
 
     if user is None:
-        return JsonResponse({'error': 'Identifiants invalides.'}, status=401)
+        return JsonResponse({'error': LOGIN_ERROR_MESSAGE}, status=401)
 
     try:
         staff = user.hotel_staff
     except StaffMember.DoesNotExist:
-        return JsonResponse({'error': 'Aucun profil hôtelier associe à ce compte.'}, status=403)
+        return JsonResponse({'error': LOGIN_ERROR_MESSAGE}, status=401)
 
     if not staff.is_active:
         return JsonResponse({'error': 'Ce compte est désactivé.'}, status=403)
@@ -5563,7 +5566,7 @@ def platform_login(request):
         if candidate and candidate.check_password(password):
             user = candidate
     if user is None:
-        return JsonResponse({'error': 'Identifiant ou mot de passe incorrect.'}, status=401)
+        return JsonResponse({'error': LOGIN_ERROR_MESSAGE}, status=401)
     if not user.is_superuser or not user.is_active:
         return JsonResponse({'error': "Ce compte n'a pas accès à la console de la plateforme."}, status=403)
     token = signing.dumps({'uid': user.id}, salt=PLATFORM_TOKEN_SALT)
