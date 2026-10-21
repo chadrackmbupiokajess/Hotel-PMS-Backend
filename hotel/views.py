@@ -69,7 +69,9 @@ ROLE_MODULES = {
     StaffMember.Role.MANAGER: [
         'Direction',
         'Reception',
+        'CheckInOut',
         'Reservations',
+        'Caisse',
         'POS',
         'Cuisine',
         'Housekeeping',
@@ -84,13 +86,34 @@ ROLE_MODULES = {
         'Administration',
         'ClotureHousekeeping',
     ],
-    StaffMember.Role.RECEPTIONIST: ['Reception', 'Reservations', 'Clients', 'Housekeeping'],
-    StaffMember.Role.SERVER: ['POS', 'Clients'],
+    # Housekeeping : consultation seule de l'etat des chambres (voir _housekeeping_read_only).
+    # POS : prise de commande et Room Charge depuis la reception (restaurant, bar, blanchisserie).
+    # Validations : demandes de remise / remboursement / annulation soumises a la Direction.
+    StaffMember.Role.RECEPTIONIST: ['Reception', 'CheckInOut', 'Reservations', 'Caisse', 'POS', 'Clients', 'Housekeeping', 'Validations'],
+    # Pas de module Clients : les dossiers clients (coordonnees, folios) restent a la Reception ; le
+    # POS fournit deja la liste des sejours en check-in pour le Room Charge.
+    StaffMember.Role.SERVER: ['POS'],
     StaffMember.Role.HOUSEKEEPING: ['Housekeeping', 'Demande', 'Checklist', 'Maintenance', 'ClotureHousekeeping'],
-    StaffMember.Role.ACCOUNTANT: ['Finance', 'Rapports', 'Stocks'],
+    # Achats : fournisseurs et bons de commande (le Manager les gere depuis Direction).
+    StaffMember.Role.ACCOUNTANT: ['Finance', 'Rapports', 'Stocks', 'Achats', 'Validations'],
     StaffMember.Role.KITCHEN: ['Cuisine'],
     StaffMember.Role.MAINTENANCE: ['Maintenance'],
 }
+
+# Roles qui voient le module Housekeeping sans pouvoir y agir : le Receptionniste consulte
+# l'etat des chambres (sale, en cours, propre, inspectee) pour attribuer une chambre au
+# check-in, mais le nettoyage, les affectations, checklists, photos et signalements restent
+# a la Gouvernante et a la Direction.
+HOUSEKEEPING_READ_ONLY_ROLES = {StaffMember.Role.RECEPTIONIST}
+
+
+def _housekeeping_read_only(staff, request):
+    """Renvoie une reponse 403 si `staff` tente une ecriture Housekeeping alors que son role n'a
+    qu'un acces en lecture ; None sinon."""
+    if request.method != 'GET' and staff.role in HOUSEKEEPING_READ_ONLY_ROLES:
+        return JsonResponse({'error': 'La Réception consulte le Housekeeping en lecture seule.'}, status=403)
+    return None
+
 
 # Cle = type de GuestRequest (demande client hors commande facturable), valeur =
 # role(s) RBAC habilite(s) a la traiter. Sert au routage automatique cote staff :
@@ -1479,6 +1502,10 @@ def _management_summary(establishment):
             'checked_in': reservations.filter(status=Reservation.ReservationStatus.CHECKED_IN).count(),
             'checked_out': reservations.filter(status=Reservation.ReservationStatus.CHECKED_OUT).count(),
             'canceled': reservations.filter(status=Reservation.ReservationStatus.CANCELED).count(),
+            # Memes regles que reception_today : utilises par le module Rapports, y compris pour le
+            # Comptable qui n'a pas acces aux listes detaillees de la Reception.
+            'arrivals_today': reservations.filter(arrival_date=timezone.localdate()).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED]).count(),
+            'departures_today': reservations.filter(departure_date=timezone.localdate()).exclude(status__in=[Reservation.ReservationStatus.CHECKED_OUT, Reservation.ReservationStatus.NO_SHOW, Reservation.ReservationStatus.CANCELED]).count(),
             'ota': reservations.filter(source=Reservation.ReservationSource.OTA).count(),
             'website': reservations.filter(source=Reservation.ReservationSource.WEBSITE).count(),
         },
@@ -1553,22 +1580,26 @@ def _staff_email_exists(establishment, email):
     return establishment.staff_members.filter(user__email=email).exists()
 
 
-@csrf_exempt
-@require_http_methods(['POST'])
-def register_establishment(request):
-    data = _payload(request)
+def _create_establishment_with_manager(data, created_by=None, extra_fields=None):
+    """Cree un hotel et son premier compte Manager / Directeur dans une seule transaction.
+
+    Partage par l'inscription libre (page d'accueil) et par la console de la plateforme
+    (super-utilisateur). Renvoie (establishment, staff, None) en cas de succes, ou
+    (None, None, JsonResponse d'erreur) si les donnees sont invalides."""
     name = (data.get('name') or '').strip()
     manager_name = (data.get('manager_name') or '').strip()
     manager_email = (data.get('manager_email') or '').strip().lower()
     password = data.get('password') or ''
     if not name:
-        return JsonResponse({'error': "Le nom de l'hôtel est obligatoire."}, status=400)
+        return None, None, JsonResponse({'error': "Le nom de l'hôtel est obligatoire."}, status=400)
     if not manager_name:
-        return JsonResponse({'error': 'Le nom du manager est obligatoire.'}, status=400)
+        return None, None, JsonResponse({'error': 'Le nom du manager est obligatoire.'}, status=400)
     if not manager_email:
-        return JsonResponse({'error': "L'email du manager est obligatoire."}, status=400)
+        return None, None, JsonResponse({'error': "L'email du manager est obligatoire."}, status=400)
+    if '@' not in manager_email or manager_email.startswith('@') or manager_email.endswith('@'):
+        return None, None, JsonResponse({'error': "L'email du manager est invalide."}, status=400)
     if len(password) < 8:
-        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
+        return None, None, JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
 
     base_slug = _compact_slug(name)
     slug = base_slug
@@ -1581,10 +1612,12 @@ def register_establishment(request):
         establishment = Establishment.objects.create(
             name=name,
             slug=slug,
-            city=(data.get('city') or '').strip(),
-            phone=(data.get('phone') or '').strip(),
-            email=(data.get('email') or '').strip(),
+            city=(data.get('city') or '').strip()[:120],
+            phone=(data.get('phone') or '').strip()[:40],
+            email=(data.get('email') or '').strip()[:254],
             is_public=bool(data.get('is_public')),
+            created_by=created_by,
+            **(extra_fields or {}),
         )
         first_name, _, last_name = manager_name.partition(' ')
         manager = User.objects.create_user(
@@ -1599,8 +1632,18 @@ def register_establishment(request):
             user=manager,
             role=StaffMember.Role.MANAGER,
         )
-        login(request, manager)
-        token = _issue_staff_session_token(staff)
+    return establishment, staff, None
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def register_establishment(request):
+    data = _payload(request)
+    establishment, staff, error = _create_establishment_with_manager(data)
+    if error:
+        return error
+    login(request, staff.user)
+    token = _issue_staff_session_token(staff)
 
     return JsonResponse(
         {
@@ -1688,8 +1731,16 @@ def login_staff(request):
             valid_matches = [staff_match for staff_match in staff_matches if staff_match.user.check_password(password)]
             if len(valid_matches) == 1:
                 user = valid_matches[0].user
-            elif len(staff_matches) > 1:
-                return JsonResponse({'error': "Precisez l'URL de l'hôtel pour cet utilisateur."}, status=401)
+            elif len(valid_matches) > 1:
+                # Meme e-mail et meme mot de passe dans plusieurs hotels (page de connexion commune "/") :
+                # le frontend affiche la liste et renvoie la demande avec le hotel_slug choisi.
+                return JsonResponse({
+                    'error': 'Ce compte existe dans plusieurs hôtels : choisissez celui auquel vous connecter.',
+                    'hotels': [
+                        {'slug': match.establishment.slug, 'name': match.establishment.name, 'city': match.establishment.city}
+                        for match in valid_matches
+                    ],
+                }, status=409)
 
     if user is None:
         return JsonResponse({'error': 'Identifiants invalides.'}, status=401)
@@ -1710,6 +1761,18 @@ def login_staff(request):
     token = _issue_staff_session_token(staff)
     _write_audit(staff.establishment, user, AuditLog.Action.LOGIN, 'StaffMember', 'Connexion a l espace hotel', staff.id, request=request)
     return JsonResponse({'staff': _staff_payload(staff), 'token': token})
+
+
+@require_http_methods(['GET'])
+def current_staff_session(request):
+    """Identite associee au jeton d'onglet (X-Staff-Token) : permet a l'espace de gestion de
+    reprendre la session ouverte depuis la page de connexion commune "/" (ou apres un rechargement)
+    sans redemander le mot de passe."""
+    # _current_staff renvoie deja None pour un compte desactive ou un hotel suspendu.
+    staff = _current_staff(request)
+    if staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    return JsonResponse({'staff': _staff_payload(staff)})
 
 
 @csrf_exempt
@@ -1825,6 +1888,9 @@ def room_housekeeping_status(request, room_id):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     room = get_object_or_404(
         current_staff.establishment.rooms.select_related('category'),
@@ -1973,6 +2039,9 @@ def housekeeping_assignment_collection(request):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2057,6 +2126,9 @@ def housekeeping_checklist_collection(request):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2102,6 +2174,9 @@ def housekeeping_template_collection(request):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2136,6 +2211,9 @@ def housekeeping_photo_collection(request):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2178,6 +2256,9 @@ def housekeeping_report_collection(request):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2240,6 +2321,9 @@ def housekeeping_offline_sync_collection(request):
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if 'Housekeeping' not in ROLE_MODULES.get(current_staff.role, []):
         return JsonResponse({'error': 'Accès réservé au Housekeeping ou à la Direction.'}, status=403)
+    read_only_error = _housekeeping_read_only(current_staff, request)
+    if read_only_error:
+        return read_only_error
 
     establishment = current_staff.establishment
     if request.method == 'GET':
@@ -2268,7 +2352,11 @@ def reservation_collection(request):
     current_staff = _current_staff(request)
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
-    if 'Reservations' not in ROLE_MODULES.get(current_staff.role, []):
+    modules = ROLE_MODULES.get(current_staff.role, [])
+    # Lecture seule des dossiers pour les modules qui les affichent sans les gerer : Rapports et
+    # Validations (Comptable : statistiques et choix du sejour concerne par un remboursement).
+    can_read_clients = request.method == 'GET' and bool({'Rapports', 'Validations'} & set(modules))
+    if 'Reservations' not in modules and not can_read_clients:
         return JsonResponse({'error': 'Accès réservé à la Réception ou à la Direction.'}, status=403)
 
     if request.method == 'GET':
@@ -3212,6 +3300,15 @@ def staff_collection(request):
         establishment=current_staff.establishment,
         user=user,
         role=role,
+    )
+    _write_audit(
+        current_staff.establishment,
+        request.user,
+        AuditLog.Action.CREATE,
+        'StaffMember',
+        f'Compte créé : {full_name} ({staff.get_role_display()})',
+        staff.id,
+        request=request,
     )
 
     return JsonResponse({'staff': _staff_payload(staff)}, status=201)
@@ -5382,6 +5479,7 @@ def _platform_user(request):
 
 def _platform_user_payload(user):
     return {
+        'id': user.id,
         'name': user.get_full_name() or user.username,
         'username': user.username,
         'email': user.email,
@@ -5417,6 +5515,10 @@ def _platform_establishment_payload(establishment, today):
         'subscription_label': establishment.get_subscription_status_display(),
         'currency': establishment.default_currency,
         'created_at': establishment.created_at.isoformat(),
+        'created_by': {
+            'id': establishment.created_by.id,
+            'name': establishment.created_by.get_full_name() or establishment.created_by.username,
+        } if establishment.created_by else None,
         'last_activity': last_activity.isoformat() if last_activity else None,
         'rooms': rooms,
         'staff': {
@@ -5474,7 +5576,10 @@ def platform_overview(request):
     if user is None:
         return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
     today = timezone.localdate()
-    establishments = [_platform_establishment_payload(item, today) for item in Establishment.objects.order_by('-created_at')]
+    establishments = [
+        _platform_establishment_payload(item, today)
+        for item in Establishment.objects.select_related('created_by').order_by('-created_at')
+    ]
     revenue_by_currency = {}
     for item in establishments:
         revenue_by_currency[item['currency']] = round(revenue_by_currency.get(item['currency'], 0) + item['revenue']['total'], 2)
@@ -5489,6 +5594,7 @@ def platform_overview(request):
         'public': sum(1 for item in establishments if item['is_public']),
         'located': sum(1 for item in establishments if item['latitude'] is not None and item['longitude'] is not None),
         'new_this_month': Establishment.objects.filter(created_at__date__gte=month_start).count(),
+        'created_by_me': sum(1 for item in establishments if item['created_by'] and item['created_by']['id'] == user.id),
         'rooms': total_rooms,
         'occupied_rooms': occupied_rooms,
         'occupancy_rate': round(occupied_rooms / total_rooms * 100) if total_rooms else 0,
@@ -5507,6 +5613,70 @@ def platform_overview(request):
         'cities': [{'city': row['city'], 'total': row['total']} for row in cities],
         'establishments': establishments,
     })
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def platform_establishment_collection(request):
+    """Creation d'un hotel par un super-utilisateur depuis la console de la plateforme.
+
+    Contrairement a l'inscription libre, le super-utilisateur n'est PAS connecte comme Manager
+    de l'hotel cree (aucune session, aucun jeton X-Staff-Token) : il transmet ensuite au
+    Manager l'adresse de son espace et ses identifiants."""
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
+    data = _payload(request)
+
+    extra_fields = {}
+    status = data.get('subscription_status') or Establishment.SubscriptionStatus.ACTIVE
+    if status not in Establishment.SubscriptionStatus.values:
+        return JsonResponse({'error': "Statut d'abonnement inconnu."}, status=400)
+    extra_fields['subscription_status'] = status
+    address = (data.get('address') or '').strip()
+    if address:
+        extra_fields['address'] = address[:240]
+    currency = (data.get('default_currency') or '').strip().upper()
+    if currency:
+        if not re.fullmatch(r'[A-Z]{3}', currency):
+            return JsonResponse({'error': 'Devise invalide (code à 3 lettres, ex : USD).'}, status=400)
+        extra_fields['default_currency'] = currency
+    latitude = data.get('latitude')
+    longitude = data.get('longitude')
+    if latitude not in [None, ''] or longitude not in [None, '']:
+        try:
+            latitude = _coordinate(latitude) if latitude not in [None, ''] else None
+            longitude = _coordinate(longitude) if longitude not in [None, ''] else None
+        except ValueError:
+            return JsonResponse({'error': 'Coordonnées invalides.'}, status=400)
+        if (latitude is None) != (longitude is None):
+            return JsonResponse({'error': 'Indiquez la latitude et la longitude ensemble.'}, status=400)
+        if not (Decimal('-90') <= latitude <= Decimal('90') and Decimal('-180') <= longitude <= Decimal('180')):
+            return JsonResponse({'error': 'Coordonnées hors limites.'}, status=400)
+        extra_fields['latitude'] = latitude
+        extra_fields['longitude'] = longitude
+
+    establishment, staff, error = _create_establishment_with_manager(data, created_by=user, extra_fields=extra_fields)
+    if error:
+        return error
+    _write_audit(
+        establishment,
+        user,
+        AuditLog.Action.CREATE,
+        'Establishment',
+        f'Hôtel créé depuis la console de la plateforme par {user.get_full_name() or user.username}',
+        establishment.id,
+        new_value={'manager': staff.user.email, 'subscription_status': establishment.subscription_status},
+        request=request,
+    )
+    establishment = Establishment.objects.select_related('created_by').get(id=establishment.id)
+    return JsonResponse(
+        {
+            'establishment': _platform_establishment_payload(establishment, timezone.localdate()),
+            'manager': {'name': staff.user.get_full_name() or staff.user.username, 'email': staff.user.email},
+        },
+        status=201,
+    )
 
 
 @csrf_exempt

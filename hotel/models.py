@@ -26,6 +26,15 @@ class Establishment(models.Model):
         choices=SubscriptionStatus.choices,
         default=SubscriptionStatus.ACTIVE,
     )
+    # Super-utilisateur de la plateforme qui a cree l'hotel depuis la console (/plateforme).
+    # Vide pour un hotel inscrit librement depuis la page d'accueil.
+    created_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='created_establishments',
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

@@ -3,7 +3,7 @@ import json
 from django.test import TestCase
 from django.urls import reverse
 
-from .models import CashClosure, Establishment, FolioCharge, HousekeepingLog, KeyCard, MaintenanceTicket, PosOrder, PosTable, Room, StaffMember, StockProduct
+from .models import CashClosure, Establishment, FolioCharge, HousekeepingLog, KeyCard, MaintenanceTicket, PosOrder, PosTable, Room, RoomCategory, StaffMember, StockProduct
 
 
 class EstablishmentOnboardingTests(TestCase):
@@ -1308,3 +1308,198 @@ class PlatformConsoleTests(TestCase):
             content_type='application/json',
         )
         self.assertEqual(login.status_code, 403)
+
+    def test_superuser_creates_hotel_with_manager_and_sees_it_as_his(self):
+        token = self.platform_token()
+        response = self.client.post(
+            reverse('platform_establishment_collection'),
+            data=json.dumps({
+                'name': 'Hotel Cree Console',
+                'city': 'Kinshasa',
+                'address': 'Avenue du Commerce 12',
+                'subscription_status': 'trial',
+                'default_currency': 'usd',
+                'is_public': True,
+                'manager_name': 'Carl Directeur',
+                'manager_email': 'Carl@Hotel.test',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(response.status_code, 201)
+        payload = response.json()
+        hotel = payload['establishment']
+        self.assertEqual(hotel['slug'], 'hotelcreeconsole')
+        self.assertEqual(hotel['subscription_status'], 'trial')
+        self.assertEqual(hotel['created_by']['name'], 'plateforme')
+        self.assertEqual(hotel['manager']['email'], 'carl@hotel.test')
+        self.assertTrue(hotel['is_public'])
+
+        # Le super-utilisateur n'est jamais connecte comme Manager de l'hotel cree.
+        self.assertEqual(self.client.get(reverse('staff_collection')).status_code, 401)
+
+        # Le Manager cree peut se connecter a son espace.
+        login = self.client_class().post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': 'carl@hotel.test', 'password': 'password123', 'hotel_slug': 'hotelcreeconsole'}),
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(login.json()['staff']['role'], StaffMember.Role.MANAGER)
+
+        overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()
+        self.assertEqual(overview['totals']['hotels'], 2)
+        self.assertEqual(overview['totals']['created_by_me'], 1)
+        by_slug = {item['slug']: item for item in overview['establishments']}
+        self.assertIsNone(by_slug['hotelconsole']['created_by'])
+        self.assertEqual(by_slug['hotelcreeconsole']['created_by']['id'], overview['user']['id'])
+
+    def test_superuser_hotel_creation_validates_input_and_token(self):
+        refused = self.client.post(
+            reverse('platform_establishment_collection'),
+            data=json.dumps({'name': 'Sans jeton', 'manager_name': 'X Y', 'manager_email': 'x@y.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        self.assertEqual(refused.status_code, 401)
+        token = self.platform_token()
+        for body in [
+            {'name': '', 'manager_name': 'X Y', 'manager_email': 'x@y.test', 'password': 'password123'},
+            {'name': 'Hotel', 'manager_name': 'X Y', 'manager_email': 'pas-un-email', 'password': 'password123'},
+            {'name': 'Hotel', 'manager_name': 'X Y', 'manager_email': 'x@y.test', 'password': 'court'},
+            {'name': 'Hotel', 'manager_name': 'X Y', 'manager_email': 'x@y.test', 'password': 'password123', 'subscription_status': 'gratuit'},
+        ]:
+            response = self.client.post(
+                reverse('platform_establishment_collection'),
+                data=json.dumps(body),
+                content_type='application/json',
+                HTTP_X_PLATFORM_TOKEN=token,
+            )
+            self.assertEqual(response.status_code, 400, body)
+        self.assertEqual(Establishment.objects.count(), 1)
+
+
+class RoleCompletionTests(TestCase):
+    """Droits des roles : Reception, Serveur, Comptable et creation d'un second Manager."""
+
+    def setUp(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({
+                'name': 'Hotel Roles',
+                'manager_name': 'Dina Manager',
+                'manager_email': 'dina@roles.test',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        self.manager_token = response.json()['token']
+        establishment = Establishment.objects.get(slug='hotelroles')
+        category = RoomCategory.objects.create(establishment=establishment, name='Standard', nightly_rate=50)
+        self.room = Room.objects.create(establishment=establishment, category=category, number='101')
+
+    def create_staff(self, role, email):
+        response = self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({'name': f'{role} test', 'email': email, 'password': 'password123', 'role': role}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+        self.assertEqual(response.status_code, 201)
+        login = self.client_class().post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': email, 'password': 'password123', 'hotel_slug': 'hotelroles'}),
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 200)
+        return login.json()['staff'], login.json()['token']
+
+    def get(self, name, token, *args):
+        return self.client_class().get(reverse(name, args=args), HTTP_X_STAFF_TOKEN=token)
+
+    def test_receptionist_modules_match_menu(self):
+        staff, token = self.create_staff(StaffMember.Role.RECEPTIONIST, 'rec@roles.test')
+        self.assertEqual(
+            staff['modules'],
+            ['Reception', 'CheckInOut', 'Reservations', 'Caisse', 'POS', 'Clients', 'Housekeeping', 'Validations'],
+        )
+        self.assertEqual(self.get('pos_order_collection', token).status_code, 200)
+        self.assertEqual(self.get('manager_approval_collection', token).status_code, 200)
+        self.assertEqual(self.get('housekeeping_assignment_collection', token).status_code, 200)
+
+    def test_receptionist_housekeeping_is_read_only(self):
+        _, token = self.create_staff(StaffMember.Role.RECEPTIONIST, 'rec2@roles.test')
+        response = self.client_class().patch(
+            reverse('room_housekeeping_status', args=[self.room.id]),
+            data=json.dumps({'action': 'mark_clean'}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=token,
+        )
+        self.assertEqual(response.status_code, 403)
+        self.room.refresh_from_db()
+        self.assertNotEqual(self.room.housekeeping_status, Room.HousekeepingStatus.CLEAN)
+
+    def test_server_only_has_pos_and_no_client_files(self):
+        staff, token = self.create_staff(StaffMember.Role.SERVER, 'server@roles.test')
+        self.assertEqual(staff['modules'], ['POS'])
+        self.assertEqual(self.get('pos_order_collection', token).status_code, 200)
+        self.assertEqual(self.get('reservation_collection', token).status_code, 403)
+
+    def test_accountant_has_purchases_validations_and_report_counters(self):
+        staff, token = self.create_staff(StaffMember.Role.ACCOUNTANT, 'compta@roles.test')
+        self.assertEqual(staff['modules'], ['Finance', 'Rapports', 'Stocks', 'Achats', 'Validations'])
+        self.assertEqual(self.get('purchase_collection', token).status_code, 200)
+        self.assertEqual(self.get('manager_approval_collection', token).status_code, 200)
+        self.assertEqual(self.get('reservation_collection', token).status_code, 200)
+        summary = self.get('management_dashboard', token).json()['summary']['reservations']
+        self.assertIn('arrivals_today', summary)
+        self.assertIn('departures_today', summary)
+
+    def test_manager_can_create_another_manager(self):
+        staff, token = self.create_staff(StaffMember.Role.MANAGER, 'adjoint@roles.test')
+        self.assertEqual(staff['role'], StaffMember.Role.MANAGER)
+        self.assertIn('Administration', staff['modules'])
+        self.assertEqual(self.get('staff_collection', token).status_code, 200)
+        self.assertEqual(StaffMember.objects.filter(role=StaffMember.Role.MANAGER).count(), 2)
+
+
+class CommonLoginPageTests(TestCase):
+    """Page de connexion commune "/" : connexion sans adresse d'hotel, puis reprise de session."""
+
+    def register(self, name, email, password='password123'):
+        return self.client_class().post(
+            reverse('register_establishment'),
+            data=json.dumps({'name': name, 'manager_name': 'Eve Manager', 'manager_email': email, 'password': password}),
+            content_type='application/json',
+        )
+
+    def login(self, **body):
+        return self.client_class().post(reverse('login_staff'), data=json.dumps(body), content_type='application/json')
+
+    def test_login_without_hotel_finds_the_hotel_and_session_can_be_resumed(self):
+        self.register('Hotel Unique', 'eve@unique.test')
+        response = self.login(identifier='eve@unique.test', password='password123')
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload['staff']['establishment']['slug'], 'hotelunique')
+
+        me = self.client_class().get(reverse('current_staff_session'), HTTP_X_STAFF_TOKEN=payload['token'])
+        self.assertEqual(me.status_code, 200)
+        self.assertEqual(me.json()['staff']['email'], 'eve@unique.test')
+        self.assertEqual(self.client_class().get(reverse('current_staff_session')).status_code, 401)
+        self.assertEqual(self.client_class().get(reverse('current_staff_session'), HTTP_X_STAFF_TOKEN='inconnu').status_code, 401)
+
+    def test_same_account_in_two_hotels_asks_which_hotel(self):
+        self.register('Hotel Nord', 'multi@hotel.test')
+        self.register('Hotel Sud', 'multi@hotel.test')
+        response = self.login(identifier='multi@hotel.test', password='password123')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual({hotel['slug'] for hotel in response.json()['hotels']}, {'hotelnord', 'hotelsud'})
+
+        chosen = self.login(identifier='multi@hotel.test', password='password123', hotel_slug='hotelsud')
+        self.assertEqual(chosen.status_code, 200)
+        self.assertEqual(chosen.json()['staff']['establishment']['slug'], 'hotelsud')
+
+    def test_wrong_password_is_refused(self):
+        self.register('Hotel Mdp', 'mdp@hotel.test')
+        self.assertEqual(self.login(identifier='mdp@hotel.test', password='mauvais123').status_code, 401)
