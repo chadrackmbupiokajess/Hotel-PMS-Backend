@@ -68,6 +68,8 @@ from .models import (
 ROLE_MODULES = {
     StaffMember.Role.MANAGER: [
         'Direction',
+        # Detail du tableau de bord (encaissements, previsions, controle, validations, achats, audit).
+        'Pilotage',
         'Reception',
         'CheckInOut',
         'Reservations',
@@ -5489,20 +5491,38 @@ def _platform_user_payload(user):
     }
 
 
+PLATFORM_ACTIVITY_WINDOW_DAYS = 7
+
+
 def _platform_establishment_payload(establishment, today):
-    rooms = _room_stats(establishment)
-    reservations = establishment.reservations.select_related('room', 'room__category').prefetch_related('folio_charges')
-    accommodation_total = Decimal('0')
-    for reservation in reservations.filter(status__in=[Reservation.ReservationStatus.CHECKED_IN, Reservation.ReservationStatus.CHECKED_OUT]):
-        accommodation_total += Decimal(str(_folio_summary(reservation)['accommodation_total']))
-    pos_total = _money(
-        establishment.pos_orders.filter(
-            status__in=[PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED],
-        ).aggregate(total=Sum(POS_NET_AMOUNT))['total']
-    )
+    """Fiche d'un hotel telle que la voit le super-administrateur du SaaS.
+
+    Confidentialite : la plateforme ne recoit AUCUNE donnee d'exploitation de l'hotel (chiffre
+    d'affaires, clients, reservations, occupation des chambres). Ces donnees appartiennent a
+    l'hotel et ne sont visibles que par son personnel. La console ne recoit que ce qui sert a
+    gerer le service : abonnement, contacts, taille du parc (nombre de chambres configurees),
+    comptes du personnel, utilisation du logiciel et etat de la mise en route."""
     staff = establishment.staff_members.select_related('user')
+    staff_total = staff.count()
     manager = staff.filter(role=StaffMember.Role.MANAGER).order_by('created_at').first()
+    room_total = establishment.rooms.count()
     last_activity = establishment.audit_logs.aggregate(last=Max('created_at'))['last']
+    window_start = timezone.now() - timedelta(days=PLATFORM_ACTIVITY_WINDOW_DAYS)
+    active_users = (
+        establishment.audit_logs.filter(created_at__gte=window_start, user__isnull=False)
+        .values('user')
+        .distinct()
+        .count()
+    )
+    has_position = establishment.latitude is not None and establishment.longitude is not None
+    setup = {
+        'manager': manager is not None,
+        'rooms': room_total > 0,
+        # Au moins un compte en plus de celui du Manager.
+        'team': staff_total > 1,
+        'public_site': establishment.is_public,
+        'position': has_position,
+    }
     return {
         'id': establishment.id,
         'name': establishment.name,
@@ -5523,32 +5543,19 @@ def _platform_establishment_payload(establishment, today):
             'name': establishment.created_by.get_full_name() or establishment.created_by.username,
         } if establishment.created_by else None,
         'last_activity': last_activity.isoformat() if last_activity else None,
-        'rooms': rooms,
+        'active_recently': bool(last_activity and last_activity >= window_start),
+        'rooms': {'total': room_total},
         'staff': {
-            'total': staff.count(),
+            'total': staff_total,
             'active': staff.filter(is_active=True).count(),
         },
+        'active_users': active_users,
         'manager': {
             'name': manager.user.get_full_name() or manager.user.username,
             'email': manager.user.email,
         } if manager else None,
-        'reservations': {
-            'total': reservations.count(),
-            'in_house': reservations.filter(status=Reservation.ReservationStatus.CHECKED_IN).count(),
-            'arrivals_today': reservations.filter(
-                arrival_date=today,
-                status__in=[Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED],
-            ).count(),
-            'upcoming': reservations.filter(
-                arrival_date__gte=today,
-                status__in=[Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED],
-            ).count(),
-        },
-        'revenue': {
-            'accommodation': float(_money(accommodation_total)),
-            'pos': float(pos_total),
-            'total': float(_money(accommodation_total) + pos_total),
-        },
+        'setup': setup,
+        'setup_complete': all(setup[key] for key in ('manager', 'rooms', 'team')),
     }
 
 
@@ -5583,11 +5590,8 @@ def platform_overview(request):
         _platform_establishment_payload(item, today)
         for item in Establishment.objects.select_related('created_by').order_by('-created_at')
     ]
-    revenue_by_currency = {}
-    for item in establishments:
-        revenue_by_currency[item['currency']] = round(revenue_by_currency.get(item['currency'], 0) + item['revenue']['total'], 2)
-    total_rooms = sum(item['rooms']['total'] for item in establishments)
-    occupied_rooms = sum(item['rooms']['occupied'] for item in establishments)
+    # Hotels a suivre : seuls les abonnements en cours comptent (un hotel suspendu n'utilise plus le service).
+    running = [item for item in establishments if item['subscription_status'] != Establishment.SubscriptionStatus.SUSPENDED]
     month_start = today.replace(day=1)
     totals = {
         'hotels': len(establishments),
@@ -5598,13 +5602,13 @@ def platform_overview(request):
         'located': sum(1 for item in establishments if item['latitude'] is not None and item['longitude'] is not None),
         'new_this_month': Establishment.objects.filter(created_at__date__gte=month_start).count(),
         'created_by_me': sum(1 for item in establishments if item['created_by'] and item['created_by']['id'] == user.id),
-        'rooms': total_rooms,
-        'occupied_rooms': occupied_rooms,
-        'occupancy_rate': round(occupied_rooms / total_rooms * 100) if total_rooms else 0,
+        'rooms': sum(item['rooms']['total'] for item in establishments),
         'staff': sum(item['staff']['active'] for item in establishments),
-        'in_house': sum(item['reservations']['in_house'] for item in establishments),
-        'arrivals_today': sum(item['reservations']['arrivals_today'] for item in establishments),
-        'revenue_by_currency': revenue_by_currency,
+        'activity_window_days': PLATFORM_ACTIVITY_WINDOW_DAYS,
+        'active_recently': sum(1 for item in running if item['active_recently']),
+        'inactive': sum(1 for item in running if not item['active_recently']),
+        'active_users': sum(item['active_users'] for item in establishments),
+        'setup_incomplete': sum(1 for item in running if not item['setup_complete']),
     }
     cities = (
         Establishment.objects.exclude(city='').values('city').annotate(total=Count('id')).order_by('-total', 'city')

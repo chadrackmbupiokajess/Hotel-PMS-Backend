@@ -1283,6 +1283,37 @@ class PlatformConsoleTests(TestCase):
         )
         self.assertIn(refused.status_code, {401, 403})
 
+    def test_platform_never_receives_hotel_business_data(self):
+        """La console du SaaS ne voit ni chiffre d'affaires, ni clients, ni reservations, ni occupation."""
+        establishment = Establishment.objects.get(slug='hotelconsole')
+        category = RoomCategory.objects.create(establishment=establishment, name='Standard', nightly_rate=50)
+        Room.objects.create(establishment=establishment, category=category, number='101')
+        login = self.client_class().post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': 'bea@hotel.test', 'password': 'password123', 'hotel_slug': 'hotelconsole'}),
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 200)
+
+        token = self.platform_token()
+        data = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()
+        for key in ['revenue_by_currency', 'in_house', 'arrivals_today', 'occupancy_rate', 'occupied_rooms']:
+            self.assertNotIn(key, data['totals'])
+        hotel = data['establishments'][0]
+        for key in ['revenue', 'reservations']:
+            self.assertNotIn(key, hotel)
+        self.assertEqual(hotel['rooms'], {'total': 1})
+
+        # Indicateurs utiles au SaaS : utilisation recente et mise en route.
+        self.assertTrue(hotel['active_recently'])
+        self.assertGreaterEqual(hotel['active_users'], 1)
+        self.assertTrue(hotel['setup']['manager'])
+        self.assertTrue(hotel['setup']['rooms'])
+        self.assertFalse(hotel['setup']['team'])
+        self.assertFalse(hotel['setup_complete'])
+        self.assertEqual(data['totals']['active_recently'], 1)
+        self.assertEqual(data['totals']['setup_incomplete'], 1)
+
     def test_platform_lists_hotels_and_updates_location_and_status(self):
         token = self.platform_token()
         overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token)
