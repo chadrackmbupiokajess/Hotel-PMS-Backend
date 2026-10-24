@@ -1383,6 +1383,143 @@ class PlatformConsoleTests(TestCase):
         for body in [{'amount': '0'}, {'method': 'cheque'}, {'months': 0}]:
             self.assertEqual(self.record_payment(token, 'hotelconsole', **body).status_code, 400, body)
 
+    def test_fixed_price_plan_and_custom_amount_payment(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .views import _add_months
+
+        token = self.platform_token()
+        response = self.client.post(
+            reverse('platform_plan_collection'),
+            data=json.dumps({'name': 'Annuel', 'billing_type': 'fixed', 'price': '200', 'duration_months': 12, 'currency': 'USD'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(response.status_code, 201)
+        plan = response.json()['plan']
+        self.assertEqual(plan['billing_type'], 'fixed')
+        self.assertEqual(plan['price'], 200.0)
+        self.assertEqual(plan['duration_months'], 12)
+        self.assertEqual(plan['monthly_price'], 16.67)
+
+        self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'plan_id': plan['id']}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        today = timezone.localdate()
+        payment = self.record_payment(token, 'hotelconsole', amount='200', months=12).json()['payment']
+        self.assertEqual(payment['period_end'], (_add_months(today, 12) - timedelta(days=1)).isoformat())
+        overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()
+        self.assertEqual(overview['billing']['mrr'], {'USD': 16.67})
+
+        # Montant fixe negocie, independant du prix de la formule.
+        custom = self.record_payment(token, 'hotelconsole', amount='150', months=6).json()['payment']
+        self.assertEqual(custom['amount'], 150.0)
+        self.assertEqual(custom['months'], 6)
+
+        invalid = self.client.post(
+            reverse('platform_plan_collection'),
+            data=json.dumps({'name': 'X', 'billing_type': 'abonnement', 'price': '10'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+    def test_lifetime_license_is_paid_once_and_never_expires(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        token = self.platform_token()
+        plan = self.client.post(
+            reverse('platform_plan_collection'),
+            data=json.dumps({'name': 'Licence', 'billing_type': 'lifetime', 'price': '900', 'currency': 'USD'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        ).json()['plan']
+        self.assertEqual(plan['billing_type'], 'lifetime')
+        self.assertEqual(plan['monthly_price'], 0.0)
+        self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'plan_id': plan['id']}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        response = self.record_payment(token, 'hotelconsole', amount='900', months=None, lifetime=True)
+        self.assertEqual(response.status_code, 201)
+        payment = response.json()['payment']
+        self.assertTrue(payment['is_lifetime'])
+        self.assertIsNone(payment['period_end'])
+        billing = response.json()['establishment']['billing']
+        self.assertTrue(billing['lifetime'])
+        self.assertEqual(billing['state'], 'lifetime')
+        self.assertIsNone(billing['due_date'])
+
+        # Meme avec une ancienne echeance, une licence a vie n'est jamais suspendue ni avertie.
+        establishment = Establishment.objects.get(slug='hotelconsole')
+        establishment.paid_until = timezone.localdate() - timedelta(days=60)
+        establishment.save()
+        login = self.staff_login()
+        self.assertEqual(login.status_code, 200)
+        self.assertIsNone(login.json()['billing_notice'])
+        overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()
+        self.assertEqual(overview['billing']['lifetime'], 1)
+        self.assertEqual(overview['billing']['mrr'], {})
+
+        # Montant fixe « a vie » sans formule.
+        other = self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'plan_id': None, 'lifetime_license': False, 'paid_until': None}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(other.status_code, 200)
+        self.assertFalse(other.json()['establishment']['billing']['lifetime'])
+        custom = self.record_payment(token, 'hotelconsole', amount='700', lifetime=True)
+        self.assertEqual(custom.status_code, 201)
+        self.assertTrue(custom.json()['establishment']['billing']['lifetime'])
+
+    def test_plan_amount_is_computed_by_server_and_period_report_is_exact(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        token = self.platform_token()
+        plan = self.create_plan(token, name='Essentiel', price='19.99')
+        self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'plan_id': plan['id']}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        # Mode « selon la formule » : le montant envoye par le navigateur est ignore.
+        paid = self.record_payment(token, 'hotelconsole', pricing='plan', months=3, amount='1').json()['payment']
+        self.assertEqual(paid['amount'], 59.97)
+        self.assertEqual(paid['currency'], 'USD')
+        # Montant fixe dans une autre devise.
+        self.record_payment(token, 'hotelconsole', pricing='custom', amount='10000', currency='CDF', months=1)
+        # 0,1 + 0,2 : aucune erreur d'arrondi sur les totaux.
+        self.record_payment(token, 'hotelconsole', pricing='custom', amount='0.10', months=1)
+        self.record_payment(token, 'hotelconsole', pricing='custom', amount='0.20', months=1)
+
+        today = timezone.localdate()
+        url = reverse('platform_payment_collection')
+        report = self.client.get(
+            url,
+            {'from': (today - timedelta(days=6)).isoformat(), 'to': today.isoformat(), 'group': 'day'},
+            HTTP_X_PLATFORM_TOKEN=token,
+        ).json()
+        self.assertEqual(report['summary']['count'], 4)
+        self.assertEqual(report['summary']['amounts'], {'CDF': 10000.0, 'USD': 60.27})
+        self.assertEqual(len(report['summary']['series']), 7)
+        self.assertEqual(report['summary']['series'][-1]['count'], 4)
+        self.assertEqual(report['summary']['by_method'][0]['label'], 'Mobile Money')
+
+        past = self.client.get(url, {'from': '2020-01-01', 'to': '2020-12-31', 'group': 'month'}, HTTP_X_PLATFORM_TOKEN=token).json()
+        self.assertEqual(past['summary']['count'], 0)
+        self.assertEqual(len(past['summary']['series']), 12)
+        self.assertEqual(self.client.get(url, {'from': '2026-02-01', 'to': '2026-01-01'}, HTTP_X_PLATFORM_TOKEN=token).status_code, 400)
+
     def test_trial_payment_starts_after_trial_and_activates_hotel(self):
         from datetime import timedelta
         from django.utils import timezone

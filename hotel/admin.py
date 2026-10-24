@@ -36,7 +36,7 @@ class StaffMemberAdmin(admin.ModelAdmin):
 
 @admin.register(SubscriptionPlan)
 class SubscriptionPlanAdmin(admin.ModelAdmin):
-    list_display = ('name', 'monthly_price', 'currency', 'is_active')
+    list_display = ('name', 'billing_type', 'monthly_price', 'duration_months', 'currency', 'is_active')
 
 
 @admin.register(SubscriptionPayment)

@@ -5,7 +5,7 @@ import re
 import secrets
 import string
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import User
@@ -5542,6 +5542,9 @@ def _optional_date(value):
 
 
 def _billing_due_date(establishment):
+    # Licence a vie : plus aucune echeance (une suspension manuelle reste possible).
+    if establishment.lifetime_license:
+        return None
     status = establishment.subscription_status
     if status == Establishment.SubscriptionStatus.TRIAL:
         return establishment.trial_ends_at
@@ -5579,11 +5582,13 @@ def _enforce_billing(establishment, today=None):
 
 
 def _billing_state(establishment, today):
-    """(etat, echeance, jours restants). Etats : suspended, no_due, overdue, due_soon, ok."""
+    """(etat, echeance, jours restants). Etats : suspended, lifetime, no_due, overdue, due_soon, ok."""
     due = _billing_due_date(establishment)
     days_left = (due - today).days if due else None
     if establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
         state = 'suspended'
+    elif establishment.lifetime_license:
+        state = 'lifetime'
     elif due is None:
         state = 'no_due'
     elif days_left < 0:
@@ -5625,12 +5630,30 @@ def _billing_notice(staff):
     return None
 
 
-def _plan_payload(plan):
+def _plan_monthly_equivalent(plan):
+    """Prix ramene a un mois (pour le revenu mensuel recurrent) : prix / duree pour un forfait,
+    0 pour une licence a vie (paiement unique, pas de revenu recurrent)."""
+    if plan.billing_type == SubscriptionPlan.BillingType.LIFETIME:
+        return 0.0
+    return float(_plan_monthly_value(plan).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+
+
+def _plan_summary(plan):
     return {
         'id': plan.id,
         'name': plan.name,
-        'monthly_price': float(plan.monthly_price),
+        'billing_type': plan.billing_type,
+        # price : prix d'un mois (par mois) ou prix total du forfait ; monthly_price : equivalent mensuel.
+        'price': float(plan.monthly_price),
+        'duration_months': plan.duration_months,
+        'monthly_price': _plan_monthly_equivalent(plan),
         'currency': plan.currency,
+    }
+
+
+def _plan_payload(plan):
+    return {
+        **_plan_summary(plan),
         'description': plan.description,
         'is_active': plan.is_active,
         'hotels': plan.establishments.count(),
@@ -5666,8 +5689,9 @@ def _subscription_payment_payload(payment):
         'method_label': PAYMENT_METHOD_LABELS.get(payment.method, payment.get_method_display()),
         'reference': payment.reference,
         'months': payment.months,
+        'is_lifetime': payment.is_lifetime,
         'period_start': payment.period_start.isoformat(),
-        'period_end': payment.period_end.isoformat(),
+        'period_end': payment.period_end.isoformat() if payment.period_end else None,
         'paid_at': payment.paid_at.isoformat(),
         'note': payment.note,
         'recorded_by': (payment.recorded_by.get_full_name() or payment.recorded_by.username) if payment.recorded_by else None,
@@ -5680,12 +5704,7 @@ def _platform_billing_payload(establishment, today):
     plan = establishment.plan
     last_payment = establishment.subscription_payments.order_by('-paid_at', '-id').first()
     return {
-        'plan': {
-            'id': plan.id,
-            'name': plan.name,
-            'monthly_price': float(plan.monthly_price),
-            'currency': plan.currency,
-        } if plan else None,
+        'plan': _plan_summary(plan) if plan else None,
         'trial_ends_at': establishment.trial_ends_at.isoformat() if establishment.trial_ends_at else None,
         'paid_until': establishment.paid_until.isoformat() if establishment.paid_until else None,
         'due_date': due.isoformat() if due else None,
@@ -5693,6 +5712,7 @@ def _platform_billing_payload(establishment, today):
         'state': state,
         'suspension_date': _billing_suspension_date(due).isoformat() if state == 'overdue' else None,
         'suspended_for_nonpayment': establishment.suspended_for_nonpayment,
+        'lifetime': establishment.lifetime_license,
         'last_payment': {
             'paid_at': last_payment.paid_at.isoformat(),
             'amount': float(last_payment.amount),
@@ -5804,10 +5824,20 @@ PLATFORM_SESSION_EXPIRED = 'Session expirée. Reconnectez-vous à la console.'
 
 
 def _amounts_by_currency(rows):
+    """Somme exacte (Decimal, jamais de flottants additionnes) par devise, arrondie au centime a la fin."""
     totals = {}
     for currency, amount in rows:
-        totals[currency] = round(totals.get(currency, 0) + float(amount or 0), 2)
-    return totals
+        totals[currency] = totals.get(currency, Decimal('0')) + Decimal(str(amount or 0))
+    return {currency: float(total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)) for currency, total in sorted(totals.items())}
+
+
+def _plan_monthly_value(plan):
+    """Equivalent mensuel exact (Decimal, non arrondi) d'une formule, pour le revenu recurrent."""
+    if plan.billing_type == SubscriptionPlan.BillingType.LIFETIME:
+        return Decimal('0')
+    if plan.billing_type == SubscriptionPlan.BillingType.FIXED:
+        return plan.monthly_price / max(plan.duration_months, 1)
+    return plan.monthly_price
 
 
 @require_http_methods(['GET'])
@@ -5843,10 +5873,14 @@ def platform_overview(request):
     }
     billing = {
         # Revenu mensuel recurrent : prix mensuel des formules des hotels au statut Actif.
+        # Somme des equivalents mensuels EXACTS (200 $ / 12 mois = 16,666...), arrondie une seule fois.
         'mrr': _amounts_by_currency(
-            (item['billing']['plan']['currency'], item['billing']['plan']['monthly_price'])
-            for item in establishments
-            if item['subscription_status'] == Establishment.SubscriptionStatus.ACTIVE and item['billing']['plan']
+            (hotel.plan.currency, _plan_monthly_value(hotel.plan))
+            for hotel in hotels
+            if hotel.subscription_status == Establishment.SubscriptionStatus.ACTIVE
+            and hotel.plan
+            and not hotel.lifetime_license
+            and hotel.plan.billing_type != SubscriptionPlan.BillingType.LIFETIME
         ),
         'collected_this_month': _amounts_by_currency(collected.values_list('currency', 'amount')),
         'payments_this_month': collected.count(),
@@ -5858,6 +5892,7 @@ def platform_overview(request):
         ),
         'without_plan': sum(1 for item in running if not item['billing']['plan']),
         'suspended_for_nonpayment': sum(1 for item in establishments if item['billing']['suspended_for_nonpayment']),
+        'lifetime': sum(1 for item in establishments if item['billing']['lifetime']),
     }
     cities = (
         Establishment.objects.exclude(city='').values('city').annotate(total=Count('id')).order_by('-total', 'city')
@@ -5999,6 +6034,9 @@ def platform_establishment_detail(request, slug):
                 return JsonResponse({'error': label}, status=400)
             setattr(establishment, field, value)
             changes[field] = value.isoformat() if value else None
+    if 'lifetime_license' in data:
+        changes['lifetime_license'] = [establishment.lifetime_license, bool(data.get('lifetime_license'))]
+        establishment.lifetime_license = bool(data.get('lifetime_license'))
     if 'is_public' in data:
         changes['is_public'] = [establishment.is_public, bool(data.get('is_public'))]
         establishment.is_public = bool(data.get('is_public'))
@@ -6064,13 +6102,29 @@ def _plan_fields_from_data(data, plan=None):
         if not name:
             return JsonResponse({'error': 'Le nom de la formule est obligatoire.'}, status=400)
         plan.name = name[:80]
-    if plan.pk is None or 'monthly_price' in data:
+    if 'billing_type' in data or plan.pk is None:
+        billing_type = data.get('billing_type') or SubscriptionPlan.BillingType.MONTHLY
+        if billing_type not in SubscriptionPlan.BillingType.values:
+            return JsonResponse({'error': 'Type de formule inconnu (par mois, forfait ou à vie).'}, status=400)
+        plan.billing_type = billing_type
+    if 'duration_months' in data or plan.pk is None:
         try:
-            price = Decimal(str(data.get('monthly_price')))
+            duration = 1 if data.get('duration_months') in [None, ''] else int(data.get('duration_months'))
+        except (TypeError, ValueError):
+            return JsonResponse({'error': 'Durée du forfait invalide.'}, status=400)
+        if duration < 1 or duration > MAX_PAYMENT_MONTHS:
+            return JsonResponse({'error': f'La durée du forfait doit être comprise entre 1 et {MAX_PAYMENT_MONTHS} mois.'}, status=400)
+        plan.duration_months = duration
+    if plan.billing_type != SubscriptionPlan.BillingType.FIXED:
+        plan.duration_months = 1
+    price_key = 'price' if 'price' in data else 'monthly_price'
+    if plan.pk is None or price_key in data:
+        try:
+            price = Decimal(str(data.get(price_key)))
         except (InvalidOperation, ValueError, TypeError):
-            return JsonResponse({'error': 'Prix mensuel invalide.'}, status=400)
+            return JsonResponse({'error': 'Prix invalide.'}, status=400)
         if not price.is_finite() or price < 0:
-            return JsonResponse({'error': 'Prix mensuel invalide.'}, status=400)
+            return JsonResponse({'error': 'Prix invalide.'}, status=400)
         plan.monthly_price = price.quantize(Decimal('0.01'))
     if 'currency' in data or plan.pk is None:
         currency = (data.get('currency') or 'USD').strip().upper()
@@ -6143,33 +6197,69 @@ def platform_establishment_payments(request, slug):
 
     data = _payload(request)
     today = timezone.localdate()
-    try:
-        amount = Decimal(str(data.get('amount')))
-    except (InvalidOperation, ValueError, TypeError):
-        return JsonResponse({'error': 'Montant invalide.'}, status=400)
-    if not amount.is_finite() or amount <= 0:
-        return JsonResponse({'error': 'Le montant doit être supérieur à zéro.'}, status=400)
     method = data.get('method') or ''
     if method not in SubscriptionPayment.Method.values:
         return JsonResponse({'error': 'Choisissez le moyen de paiement.'}, status=400)
-    try:
-        months = 1 if data.get('months') in [None, ''] else int(data.get('months'))
-    except (TypeError, ValueError):
-        return JsonResponse({'error': 'Nombre de mois invalide.'}, status=400)
-    if months < 1 or months > MAX_PAYMENT_MONTHS:
-        return JsonResponse({'error': f'Le nombre de mois doit être compris entre 1 et {MAX_PAYMENT_MONTHS}.'}, status=400)
+    plan = establishment.plan
+    # pricing = "plan" : le montant est calcule ICI d'apres la formule (jamais celui envoye par le
+    # navigateur) ; "custom" : montant fixe saisi dans la console.
+    pricing = data.get('pricing') or 'custom'
+    if pricing not in ('plan', 'custom'):
+        return JsonResponse({'error': 'Mode de calcul inconnu.'}, status=400)
+
+    def parse_months():
+        try:
+            value = 1 if data.get('months') in [None, ''] else int(data.get('months'))
+        except (TypeError, ValueError):
+            return None
+        return value if 1 <= value <= MAX_PAYMENT_MONTHS else None
+
+    if pricing == 'plan':
+        if plan is None:
+            return JsonResponse({'error': "Cet hôtel n'a pas de formule : choisissez-en une ou utilisez un montant fixe."}, status=400)
+        is_lifetime = plan.billing_type == SubscriptionPlan.BillingType.LIFETIME
+        if is_lifetime:
+            months = 0
+            amount = plan.monthly_price
+        elif plan.billing_type == SubscriptionPlan.BillingType.FIXED:
+            months = plan.duration_months
+            amount = plan.monthly_price
+        else:
+            months = parse_months()
+            if months is None:
+                return JsonResponse({'error': f'Le nombre de mois doit être compris entre 1 et {MAX_PAYMENT_MONTHS}.'}, status=400)
+            amount = plan.monthly_price * months
+        if amount <= 0:
+            return JsonResponse({'error': 'Le prix de cette formule est de zéro : utilisez un montant fixe.'}, status=400)
+    else:
+        try:
+            amount = Decimal(str(data.get('amount')).replace(',', '.'))
+        except (InvalidOperation, ValueError, TypeError):
+            return JsonResponse({'error': 'Montant invalide.'}, status=400)
+        if not amount.is_finite() or amount <= 0:
+            return JsonResponse({'error': 'Le montant doit être supérieur à zéro.'}, status=400)
+        # Licence a vie demandee explicitement (durée « À vie »).
+        is_lifetime = bool(data.get('lifetime'))
+        if is_lifetime:
+            months = 0
+        else:
+            months = parse_months()
+            if months is None:
+                return JsonResponse({'error': f'Le nombre de mois doit être compris entre 1 et {MAX_PAYMENT_MONTHS}.'}, status=400)
     try:
         paid_at = _optional_date(data.get('paid_at')) or today
-        period_start = _optional_date(data.get('period_start')) or _payment_period_start(establishment, today)
+        period_start = _optional_date(data.get('period_start')) or (paid_at if is_lifetime else _payment_period_start(establishment, today))
     except ValueError:
         return JsonResponse({'error': 'Date invalide.'}, status=400)
     if paid_at > today:
         return JsonResponse({'error': 'La date de paiement ne peut pas être dans le futur.'}, status=400)
-    plan = establishment.plan
-    currency = (data.get('currency') or (plan.currency if plan else 'USD')).strip().upper()
+    if pricing == 'plan':
+        currency = plan.currency
+    else:
+        currency = (data.get('currency') or (plan.currency if plan else 'USD')).strip().upper()
     if not re.fullmatch(r'[A-Z]{3}', currency):
         return JsonResponse({'error': 'Devise invalide (code à 3 lettres, ex : USD).'}, status=400)
-    period_end = _add_months(period_start, months) - timedelta(days=1)
+    period_end = None if is_lifetime else _add_months(period_start, months) - timedelta(days=1)
 
     previous_status = establishment.subscription_status
     with transaction.atomic():
@@ -6177,11 +6267,12 @@ def platform_establishment_payments(request, slug):
             establishment=establishment,
             plan=plan,
             receipt_number=f'TMP-{secrets.token_hex(8)}',
-            amount=amount.quantize(Decimal('0.01')),
+            amount=amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP),
             currency=currency,
             method=method,
             reference=(data.get('reference') or '').strip()[:120],
             months=months,
+            is_lifetime=is_lifetime,
             period_start=period_start,
             period_end=period_end,
             paid_at=paid_at,
@@ -6191,7 +6282,10 @@ def platform_establishment_payments(request, slug):
         payment.receipt_number = f'DH-{paid_at.year}-{payment.id:05d}'
         payment.save(update_fields=['receipt_number'])
 
-        if establishment.paid_until is None or period_end > establishment.paid_until:
+        if is_lifetime:
+            establishment.lifetime_license = True
+            establishment.paid_until = None
+        elif establishment.paid_until is None or period_end > establishment.paid_until:
             establishment.paid_until = period_end
         if previous_status == Establishment.SubscriptionStatus.TRIAL:
             establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
@@ -6200,7 +6294,7 @@ def platform_establishment_payments(request, slug):
         ):
             establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
             establishment.suspended_for_nonpayment = False
-        establishment.save(update_fields=['paid_until', 'subscription_status', 'suspended_for_nonpayment'])
+        establishment.save(update_fields=['paid_until', 'subscription_status', 'suspended_for_nonpayment', 'lifetime_license'])
         _write_audit(
             establishment,
             user,
@@ -6212,7 +6306,8 @@ def platform_establishment_payments(request, slug):
             new_value={
                 'amount': str(payment.amount),
                 'currency': payment.currency,
-                'period_end': period_end.isoformat(),
+                'period_end': period_end.isoformat() if period_end else None,
+                'lifetime': is_lifetime,
                 'subscription_status': establishment.subscription_status,
             },
             request=request,
@@ -6228,14 +6323,93 @@ def platform_establishment_payments(request, slug):
     )
 
 
+MAX_REPORT_DAYS = 3700
+
+
+def _report_buckets(start, end, group):
+    """Decoupe [start, end] en tranches (jour, semaine du lundi au dimanche, mois civil)."""
+    buckets = []
+    cursor = start
+    while cursor <= end:
+        if group == 'day':
+            bucket_end = cursor
+        elif group == 'week':
+            bucket_end = cursor + timedelta(days=6 - cursor.weekday())
+        else:
+            bucket_end = _add_months(cursor.replace(day=1), 1) - timedelta(days=1)
+        bucket_end = min(bucket_end, end)
+        buckets.append((cursor, bucket_end))
+        cursor = bucket_end + timedelta(days=1)
+    return buckets
+
+
 @require_http_methods(['GET'])
 def platform_payment_collection(request):
-    """Derniers paiements d'abonnement recus, tous hotels confondus."""
+    """Paiements d'abonnement recus, tous hotels confondus.
+
+    Sans parametre : les 100 derniers. Avec ?from=AAAA-MM-JJ&to=AAAA-MM-JJ (&group=day|week|month) :
+    les paiements de la periode (date de paiement) et leur synthese exacte par devise, moyen de
+    paiement, formule et tranche de temps."""
     user = _platform_user(request)
     if user is None:
         return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
-    payments = SubscriptionPayment.objects.select_related('establishment', 'plan', 'recorded_by')[:100]
-    return JsonResponse({'payments': [_subscription_payment_payload(payment) for payment in payments]})
+    payments = SubscriptionPayment.objects.select_related('establishment', 'plan', 'recorded_by')
+    if 'from' not in request.GET and 'to' not in request.GET:
+        return JsonResponse({'payments': [_subscription_payment_payload(payment) for payment in payments[:100]]})
+
+    try:
+        start = _optional_date(request.GET.get('from'))
+        end = _optional_date(request.GET.get('to'))
+    except ValueError:
+        return JsonResponse({'error': 'Dates de période invalides.'}, status=400)
+    if start is None or end is None:
+        return JsonResponse({'error': 'Indiquez le début et la fin de la période.'}, status=400)
+    if start > end:
+        return JsonResponse({'error': 'La date de début doit précéder la date de fin.'}, status=400)
+    days = (end - start).days + 1
+    if days > MAX_REPORT_DAYS:
+        return JsonResponse({'error': 'Période trop longue (10 ans maximum).'}, status=400)
+    group = request.GET.get('group') or ('day' if days <= 31 else 'week' if days <= 120 else 'month')
+    if group not in ('day', 'week', 'month'):
+        return JsonResponse({'error': 'Regroupement inconnu.'}, status=400)
+    if group == 'day' and days > 400:
+        group = 'month'
+
+    selected = list(payments.filter(paid_at__gte=start, paid_at__lte=end))
+
+    def summarize(rows):
+        return {'count': len(rows), 'amounts': _amounts_by_currency((row.currency, row.amount) for row in rows)}
+
+    by_method = []
+    for method in SubscriptionPayment.Method.values:
+        rows = [payment for payment in selected if payment.method == method]
+        if rows:
+            by_method.append({'method': method, 'label': PAYMENT_METHOD_LABELS.get(method, method), **summarize(rows)})
+    plan_names = sorted({payment.plan.name if payment.plan else '' for payment in selected})
+    by_plan = [
+        {'plan': name or None, **summarize([payment for payment in selected if (payment.plan.name if payment.plan else '') == name])}
+        for name in plan_names
+    ]
+    series = [
+        {
+            'start': bucket_start.isoformat(),
+            'end': bucket_end.isoformat(),
+            **summarize([payment for payment in selected if bucket_start <= payment.paid_at <= bucket_end]),
+        }
+        for bucket_start, bucket_end in _report_buckets(start, end, group)
+    ]
+    return JsonResponse({
+        'period': {'from': start.isoformat(), 'to': end.isoformat(), 'days': days, 'group': group},
+        'summary': {
+            **summarize(selected),
+            'lifetime_count': sum(1 for payment in selected if payment.is_lifetime),
+            'hotels': len({payment.establishment_id for payment in selected}),
+            'by_method': by_method,
+            'by_plan': by_plan,
+            'series': series,
+        },
+        'payments': [_subscription_payment_payload(payment) for payment in selected[:500]],
+    })
 
 
 # --- Outils de support ----------------------------------------------------------------------

@@ -47,6 +47,8 @@ class Establishment(models.Model):
     trial_ends_at = models.DateField(null=True, blank=True)
     # Dernier jour couvert par les paiements (statut Actif). Vide = aucune echeance suivie.
     paid_until = models.DateField(null=True, blank=True)
+    # Licence a vie : l'hotel a paye une fois pour toutes, plus aucune echeance ni suspension automatique.
+    lifetime_license = models.BooleanField(default=False)
     # Vrai quand la suspension a ete declenchee automatiquement faute de paiement : un paiement
     # enregistre ensuite reactive l'hotel. Une suspension manuelle, elle, reste en place.
     suspended_for_nonpayment = models.BooleanField(default=False)
@@ -1245,10 +1247,23 @@ class PurchaseOrderLine(models.Model):
 
 
 class SubscriptionPlan(models.Model):
-    """Formule d'abonnement au SaaS (Basique, Pro...), geree depuis la console de la plateforme."""
+    """Formule d'abonnement au SaaS (Basique, Pro...), geree depuis la console de la plateforme.
+
+    Trois types : "par mois" (monthly_price = prix d'un mois, l'hotel paie le nombre de mois voulu),
+    "forfait" (monthly_price = prix total du forfait, qui couvre duration_months mois) ou "a vie"
+    (monthly_price = prix unique : l'hotel paie une fois et ne paie plus jamais)."""
+
+    class BillingType(models.TextChoices):
+        MONTHLY = 'monthly', 'Par mois'
+        FIXED = 'fixed', 'Forfait'
+        LIFETIME = 'lifetime', 'A vie'
 
     name = models.CharField(max_length=80)
+    billing_type = models.CharField(max_length=10, choices=BillingType.choices, default=BillingType.MONTHLY)
+    # Prix d'un mois (formule par mois) ou prix total du forfait (formule forfait).
     monthly_price = models.DecimalField(max_digits=10, decimal_places=2)
+    # Nombre de mois couverts par un forfait (1 pour une formule par mois).
+    duration_months = models.PositiveSmallIntegerField(default=1)
     currency = models.CharField(max_length=3, default='USD')
     description = models.CharField(max_length=240, blank=True)
     is_active = models.BooleanField(default=True)
@@ -1258,6 +1273,10 @@ class SubscriptionPlan(models.Model):
         ordering = ('monthly_price', 'name')
 
     def __str__(self):
+        if self.billing_type == self.BillingType.LIFETIME:
+            return f'{self.name} ({self.monthly_price} {self.currency}, a vie)'
+        if self.billing_type == self.BillingType.FIXED:
+            return f'{self.name} ({self.monthly_price} {self.currency} pour {self.duration_months} mois)'
         return f'{self.name} ({self.monthly_price} {self.currency}/mois)'
 
 
@@ -1281,8 +1300,10 @@ class SubscriptionPayment(models.Model):
     method = models.CharField(max_length=20, choices=Method.choices)
     reference = models.CharField(max_length=120, blank=True)
     months = models.PositiveSmallIntegerField(default=1)
+    # Paiement unique d'une licence a vie : pas de fin de periode (period_end vide, months = 0).
+    is_lifetime = models.BooleanField(default=False)
     period_start = models.DateField()
-    period_end = models.DateField()
+    period_end = models.DateField(null=True, blank=True)
     paid_at = models.DateField()
     note = models.CharField(max_length=240, blank=True)
     recorded_by = models.ForeignKey(
