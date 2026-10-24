@@ -1314,6 +1314,202 @@ class PlatformConsoleTests(TestCase):
         self.assertEqual(data['totals']['active_recently'], 1)
         self.assertEqual(data['totals']['setup_incomplete'], 1)
 
+    # --- Facturation des abonnements -------------------------------------------------------
+
+    def create_plan(self, token, name='Pro', price='49'):
+        response = self.client.post(
+            reverse('platform_plan_collection'),
+            data=json.dumps({'name': name, 'monthly_price': price, 'currency': 'usd'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(response.status_code, 201)
+        return response.json()['plan']
+
+    def record_payment(self, token, slug, **extra):
+        body = {'amount': '49', 'method': 'mobile_money', 'months': 1, 'reference': 'MP-123'}
+        body.update(extra)
+        return self.client.post(
+            reverse('platform_establishment_payments', args=[slug]),
+            data=json.dumps(body),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+
+    def staff_login(self):
+        return self.client_class().post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': 'bea@hotel.test', 'password': 'password123', 'hotel_slug': 'hotelconsole'}),
+            content_type='application/json',
+        )
+
+    def test_payment_extends_due_date_and_issues_receipt(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from .views import _add_months
+
+        token = self.platform_token()
+        plan = self.create_plan(token)
+        self.assertEqual(plan['currency'], 'USD')
+        patched = self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'plan_id': plan['id']}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(patched.status_code, 200)
+        self.assertEqual(patched.json()['establishment']['billing']['plan']['name'], 'Pro')
+
+        today = timezone.localdate()
+        response = self.record_payment(token, 'hotelconsole', months=2)
+        self.assertEqual(response.status_code, 201)
+        payment = response.json()['payment']
+        self.assertTrue(payment['receipt_number'].startswith(f'DH-{today.year}-'))
+        self.assertEqual(payment['period_start'], today.isoformat())
+        expected_end = _add_months(today, 2) - timedelta(days=1)
+        self.assertEqual(payment['period_end'], expected_end.isoformat())
+        self.assertEqual(response.json()['establishment']['billing']['paid_until'], expected_end.isoformat())
+
+        # Un second paiement continue a la suite du premier.
+        second = self.record_payment(token, 'hotelconsole').json()['payment']
+        self.assertEqual(second['period_start'], (expected_end + timedelta(days=1)).isoformat())
+
+        listing = self.client.get(reverse('platform_establishment_payments', args=['hotelconsole']), HTTP_X_PLATFORM_TOKEN=token)
+        self.assertEqual(len(listing.json()['payments']), 2)
+        overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()
+        self.assertEqual(overview['billing']['collected_this_month'], {'USD': 98.0})
+        self.assertEqual(overview['billing']['mrr'], {'USD': 49.0})
+
+        for body in [{'amount': '0'}, {'method': 'cheque'}, {'months': 0}]:
+            self.assertEqual(self.record_payment(token, 'hotelconsole', **body).status_code, 400, body)
+
+    def test_trial_payment_starts_after_trial_and_activates_hotel(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        token = self.platform_token()
+        created = self.client.post(
+            reverse('platform_establishment_collection'),
+            data=json.dumps({
+                'name': 'Hotel Essai',
+                'subscription_status': 'trial',
+                'trial_days': 14,
+                'manager_name': 'Eva Essai',
+                'manager_email': 'eva@essai.test',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        ).json()['establishment']
+        trial_end = timezone.localdate() + timedelta(days=13)
+        self.assertEqual(created['billing']['trial_ends_at'], trial_end.isoformat())
+
+        response = self.record_payment(token, created['slug'])
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['payment']['period_start'], (trial_end + timedelta(days=1)).isoformat())
+        self.assertEqual(response.json()['establishment']['subscription_status'], 'active')
+
+    def test_overdue_hotel_is_suspended_then_reactivated_by_payment(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        establishment = Establishment.objects.get(slug='hotelconsole')
+        today = timezone.localdate()
+
+        # Dans le delai de grace : acces maintenu, le Manager est averti.
+        establishment.paid_until = today - timedelta(days=2)
+        establishment.save()
+        login = self.staff_login()
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(login.json()['billing_notice']['level'], 'danger')
+
+        # Echeance a venir : simple avertissement.
+        establishment.paid_until = today + timedelta(days=3)
+        establishment.save()
+        self.assertEqual(self.staff_login().json()['billing_notice']['level'], 'warning')
+        establishment.paid_until = today + timedelta(days=30)
+        establishment.save()
+        self.assertIsNone(self.staff_login().json()['billing_notice'])
+
+        # Delai de grace depasse : suspension automatique.
+        establishment.paid_until = today - timedelta(days=8)
+        establishment.save()
+        self.assertEqual(self.staff_login().status_code, 403)
+        establishment.refresh_from_db()
+        self.assertEqual(establishment.subscription_status, 'suspended')
+        self.assertTrue(establishment.suspended_for_nonpayment)
+
+        # La reactivation manuelle sans paiement est refusee (l'hotel serait resuspendu aussitot).
+        token = self.platform_token()
+        refused = self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'subscription_status': 'active'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(refused.status_code, 400)
+
+        # Un paiement reactive l'hotel suspendu faute de paiement.
+        response = self.record_payment(token, 'hotelconsole')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['payment']['period_start'], today.isoformat())
+        establishment.refresh_from_db()
+        self.assertEqual(establishment.subscription_status, 'active')
+        self.assertFalse(establishment.suspended_for_nonpayment)
+        self.assertEqual(self.staff_login().status_code, 200)
+
+    def test_payment_does_not_lift_a_manual_suspension_unless_asked(self):
+        token = self.platform_token()
+        self.client.patch(
+            reverse('platform_establishment_detail', args=['hotelconsole']),
+            data=json.dumps({'subscription_status': 'suspended'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.record_payment(token, 'hotelconsole')
+        self.assertEqual(Establishment.objects.get(slug='hotelconsole').subscription_status, 'suspended')
+        self.record_payment(token, 'hotelconsole', reactivate=True)
+        self.assertEqual(Establishment.objects.get(slug='hotelconsole').subscription_status, 'active')
+
+    # --- Outils de support -------------------------------------------------------------------
+
+    def test_support_resets_manager_password_and_lists_logins(self):
+        from .models import AuditLog, StaffSessionToken
+
+        self.assertEqual(self.staff_login().status_code, 200)
+        manager = StaffMember.objects.get(user__email='bea@hotel.test')
+        self.assertTrue(StaffSessionToken.objects.filter(staff=manager).exists())
+
+        token = self.platform_token()
+        hotel = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()['establishments'][0]
+        self.assertEqual(hotel['managers'][0]['id'], manager.id)
+
+        url = reverse('platform_reset_manager_password', args=['hotelconsole', manager.id])
+        self.assertEqual(self.client.post(url, content_type='application/json').status_code, 401)
+        response = self.client.post(url, data=json.dumps({}), content_type='application/json', HTTP_X_PLATFORM_TOKEN=token)
+        self.assertEqual(response.status_code, 200)
+        new_password = response.json()['password']
+        self.assertGreaterEqual(len(new_password), 8)
+        self.assertEqual(response.json()['login_path'], '/hotelconsole/admin')
+        self.assertFalse(StaffSessionToken.objects.filter(staff=manager).exists())
+        # Le mot de passe n'apparait jamais dans le journal.
+        self.assertFalse(AuditLog.objects.filter(summary__contains=new_password).exists())
+
+        self.assertEqual(self.staff_login().status_code, 401)
+        login = self.client_class().post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': 'bea@hotel.test', 'password': new_password, 'hotel_slug': 'hotelconsole'}),
+            content_type='application/json',
+        )
+        self.assertEqual(login.status_code, 200)
+
+        logins = self.client.get(reverse('platform_establishment_logins', args=['hotelconsole']), HTTP_X_PLATFORM_TOKEN=token)
+        self.assertEqual(logins.status_code, 200)
+        entries = logins.json()['logins']
+        self.assertGreaterEqual(len(entries), 2)
+        self.assertEqual(entries[0]['action_label'], 'Connexion')
+        self.assertEqual(entries[0]['email'], 'bea@hotel.test')
+
     def test_platform_lists_hotels_and_updates_location_and_status(self):
         token = self.platform_token()
         overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token)

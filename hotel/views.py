@@ -58,6 +58,8 @@ from .models import (
     StaffMember,
     StaffSessionToken,
     StockMovement,
+    SubscriptionPayment,
+    SubscriptionPlan,
     StockProduct,
     Supplier,
     WaitingListEntry,
@@ -1540,7 +1542,9 @@ def _current_staff(request):
     # deja ouverte (la connexion refusait deja les comptes inactifs, pas les sessions en cours).
     if not staff.is_active:
         return None
-    # Un hotel suspendu par l'administrateur de la plateforme perd l'acces a son espace de gestion.
+    # Un hotel suspendu par l'administrateur de la plateforme (ou automatiquement faute de paiement,
+    # voir _enforce_billing) perd l'acces a son espace de gestion.
+    _enforce_billing(staff.establishment)
     if staff.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
         return None
     return staff
@@ -1757,6 +1761,7 @@ def login_staff(request):
 
     if not staff.is_active:
         return JsonResponse({'error': 'Ce compte est désactivé.'}, status=403)
+    _enforce_billing(staff.establishment)
     if staff.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
         return JsonResponse({'error': "L'abonnement de cet hôtel est suspendu. Contactez l'équipe Digit.Hotels."}, status=403)
     if hotel_slug and staff.establishment.slug != hotel_slug:
@@ -1765,7 +1770,7 @@ def login_staff(request):
     login(request, user)
     token = _issue_staff_session_token(staff)
     _write_audit(staff.establishment, user, AuditLog.Action.LOGIN, 'StaffMember', 'Connexion a l espace hotel', staff.id, request=request)
-    return JsonResponse({'staff': _staff_payload(staff), 'token': token})
+    return JsonResponse({'staff': _staff_payload(staff), 'token': token, 'billing_notice': _billing_notice(staff)})
 
 
 @require_http_methods(['GET'])
@@ -1777,7 +1782,7 @@ def current_staff_session(request):
     staff = _current_staff(request)
     if staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
-    return JsonResponse({'staff': _staff_payload(staff)})
+    return JsonResponse({'staff': _staff_payload(staff), 'billing_notice': _billing_notice(staff)})
 
 
 @csrf_exempt
@@ -4993,6 +4998,7 @@ def establishment_overview(request, slug):
 @require_http_methods(['GET', 'POST'])
 def public_establishment_site(request, slug):
     establishment = get_object_or_404(Establishment, slug=slug)
+    _enforce_billing(establishment)
     if not establishment.is_public or establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
         return JsonResponse({'error': 'Le site public de cet hôtel est désactivé.'}, status=404)
 
@@ -5494,32 +5500,235 @@ def _platform_user_payload(user):
 PLATFORM_ACTIVITY_WINDOW_DAYS = 7
 
 
+# ---------------------------------------------------------------------------
+# Facturation des abonnements au SaaS
+# ---------------------------------------------------------------------------
+# Echeance suivie : dernier jour de l'essai (statut Essai) ou dernier jour paye (statut Actif).
+# Une fois l'echeance passee, l'hotel garde l'acces pendant BILLING_GRACE_DAYS jours (son Manager
+# voit un avertissement), puis il est suspendu automatiquement. La verification se fait a la volee
+# (connexion, chaque requete du personnel, site public, console) : aucune tache planifiee requise.
+# Un hotel sans echeance (paid_until / trial_ends_at vides, ex. hotels inscrits avant la facturation)
+# n'est jamais suspendu automatiquement.
+BILLING_GRACE_DAYS = 7
+BILLING_WARNING_DAYS = 7
+DEFAULT_TRIAL_DAYS = 14
+MAX_PAYMENT_MONTHS = 36
+
+FRENCH_MONTHS = [
+    'janvier', 'février', 'mars', 'avril', 'mai', 'juin',
+    'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre',
+]
+
+
+def _french_date(value):
+    return f'{value.day} {FRENCH_MONTHS[value.month - 1]} {value.year}'
+
+
+def _add_months(value, months):
+    """Meme jour, `months` mois plus tard (31 janvier + 1 mois = dernier jour de fevrier)."""
+    month_index = value.month - 1 + months
+    year = value.year + month_index // 12
+    month = month_index % 12 + 1
+    next_month_first = date(year + month // 12, month % 12 + 1, 1)
+    last_day = (next_month_first - timedelta(days=1)).day
+    return date(year, month, min(value.day, last_day))
+
+
+def _optional_date(value):
+    """Date ISO (AAAA-MM-JJ) ou None pour une valeur vide. Leve ValueError si invalide."""
+    if value in [None, '']:
+        return None
+    return date.fromisoformat(str(value)[:10])
+
+
+def _billing_due_date(establishment):
+    status = establishment.subscription_status
+    if status == Establishment.SubscriptionStatus.TRIAL:
+        return establishment.trial_ends_at
+    if status == Establishment.SubscriptionStatus.ACTIVE:
+        return establishment.paid_until
+    return establishment.paid_until or establishment.trial_ends_at
+
+
+def _billing_suspension_date(due):
+    """Premier jour ou l'hotel est suspendu faute de paiement."""
+    return due + timedelta(days=BILLING_GRACE_DAYS + 1)
+
+
+def _enforce_billing(establishment, today=None):
+    """Suspend l'hotel si son echeance est depassee de plus de BILLING_GRACE_DAYS jours."""
+    if establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+        return False
+    due = _billing_due_date(establishment)
+    today = today or timezone.localdate()
+    if due is None or today < _billing_suspension_date(due):
+        return False
+    establishment.subscription_status = Establishment.SubscriptionStatus.SUSPENDED
+    establishment.suspended_for_nonpayment = True
+    establishment.save(update_fields=['subscription_status', 'suspended_for_nonpayment'])
+    _write_audit(
+        establishment,
+        None,
+        AuditLog.Action.UPDATE,
+        'Establishment',
+        f'Abonnement suspendu automatiquement : échéance du {_french_date(due)} dépassée',
+        establishment.id,
+        new_value={'subscription_status': 'suspended', 'due_date': due.isoformat()},
+    )
+    return True
+
+
+def _billing_state(establishment, today):
+    """(etat, echeance, jours restants). Etats : suspended, no_due, overdue, due_soon, ok."""
+    due = _billing_due_date(establishment)
+    days_left = (due - today).days if due else None
+    if establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+        state = 'suspended'
+    elif due is None:
+        state = 'no_due'
+    elif days_left < 0:
+        state = 'overdue'
+    elif days_left <= BILLING_WARNING_DAYS:
+        state = 'due_soon'
+    else:
+        state = 'ok'
+    return state, due, days_left
+
+
+def _billing_notice(staff):
+    """Avertissement d'echeance affiche au Manager dans son espace de gestion (sinon None)."""
+    if staff.role != StaffMember.Role.MANAGER:
+        return None
+    establishment = staff.establishment
+    state, due, days_left = _billing_state(establishment, timezone.localdate())
+    is_trial = establishment.subscription_status == Establishment.SubscriptionStatus.TRIAL
+    if state == 'due_soon':
+        when = "aujourd'hui" if days_left == 0 else f'le {_french_date(due)}'
+        if is_trial:
+            message = (
+                f"Votre période d'essai se termine {when}. Contactez l'équipe Digit.Hotels pour choisir votre "
+                "formule et continuer à utiliser le logiciel."
+            )
+        else:
+            message = (
+                f'Votre abonnement Digit.Hotels arrive à échéance {when}. '
+                'Pensez à effectuer le paiement pour éviter toute interruption.'
+            )
+        return {'level': 'warning', 'message': message, 'due_date': due.isoformat()}
+    if state == 'overdue':
+        what = "Votre période d'essai est terminée" if is_trial else 'Votre abonnement Digit.Hotels est arrivé à échéance'
+        message = (
+            f'{what} depuis le {_french_date(due)}. Sans paiement, l\'accès à votre espace sera suspendu le '
+            f'{_french_date(_billing_suspension_date(due))}. Contactez l\'équipe Digit.Hotels.'
+        )
+        return {'level': 'danger', 'message': message, 'due_date': due.isoformat()}
+    return None
+
+
+def _plan_payload(plan):
+    return {
+        'id': plan.id,
+        'name': plan.name,
+        'monthly_price': float(plan.monthly_price),
+        'currency': plan.currency,
+        'description': plan.description,
+        'is_active': plan.is_active,
+        'hotels': plan.establishments.count(),
+    }
+
+
+PAYMENT_METHOD_LABELS = {
+    SubscriptionPayment.Method.MOBILE_MONEY: 'Mobile Money',
+    SubscriptionPayment.Method.CASH: 'Espèces',
+    SubscriptionPayment.Method.BANK_TRANSFER: 'Virement bancaire',
+    SubscriptionPayment.Method.CARD: 'Carte bancaire',
+    SubscriptionPayment.Method.OTHER: 'Autre',
+}
+
+
+def _subscription_payment_payload(payment):
+    establishment = payment.establishment
+    return {
+        'id': payment.id,
+        'receipt_number': payment.receipt_number,
+        'establishment': {
+            'name': establishment.name,
+            'slug': establishment.slug,
+            'city': establishment.city,
+            'address': establishment.address,
+            'phone': establishment.phone,
+            'email': establishment.email,
+        },
+        'plan': payment.plan.name if payment.plan else None,
+        'amount': float(payment.amount),
+        'currency': payment.currency,
+        'method': payment.method,
+        'method_label': PAYMENT_METHOD_LABELS.get(payment.method, payment.get_method_display()),
+        'reference': payment.reference,
+        'months': payment.months,
+        'period_start': payment.period_start.isoformat(),
+        'period_end': payment.period_end.isoformat(),
+        'paid_at': payment.paid_at.isoformat(),
+        'note': payment.note,
+        'recorded_by': (payment.recorded_by.get_full_name() or payment.recorded_by.username) if payment.recorded_by else None,
+        'created_at': payment.created_at.isoformat(),
+    }
+
+
+def _platform_billing_payload(establishment, today):
+    state, due, days_left = _billing_state(establishment, today)
+    plan = establishment.plan
+    last_payment = establishment.subscription_payments.order_by('-paid_at', '-id').first()
+    return {
+        'plan': {
+            'id': plan.id,
+            'name': plan.name,
+            'monthly_price': float(plan.monthly_price),
+            'currency': plan.currency,
+        } if plan else None,
+        'trial_ends_at': establishment.trial_ends_at.isoformat() if establishment.trial_ends_at else None,
+        'paid_until': establishment.paid_until.isoformat() if establishment.paid_until else None,
+        'due_date': due.isoformat() if due else None,
+        'days_left': days_left,
+        'state': state,
+        'suspension_date': _billing_suspension_date(due).isoformat() if state == 'overdue' else None,
+        'suspended_for_nonpayment': establishment.suspended_for_nonpayment,
+        'last_payment': {
+            'paid_at': last_payment.paid_at.isoformat(),
+            'amount': float(last_payment.amount),
+            'currency': last_payment.currency,
+            'receipt_number': last_payment.receipt_number,
+        } if last_payment else None,
+    }
+
+
 def _platform_establishment_payload(establishment, today):
     """Fiche d'un hotel telle que la voit le super-administrateur du SaaS.
 
     Confidentialite : la plateforme ne recoit AUCUNE donnee d'exploitation de l'hotel (chiffre
     d'affaires, clients, reservations, occupation des chambres). Ces donnees appartiennent a
     l'hotel et ne sont visibles que par son personnel. La console ne recoit que ce qui sert a
-    gerer le service : abonnement, contacts, taille du parc (nombre de chambres configurees),
-    comptes du personnel, utilisation du logiciel et etat de la mise en route."""
-    staff = establishment.staff_members.select_related('user')
-    staff_total = staff.count()
-    manager = staff.filter(role=StaffMember.Role.MANAGER).order_by('created_at').first()
-    room_total = establishment.rooms.count()
-    last_activity = establishment.audit_logs.aggregate(last=Max('created_at'))['last']
-    window_start = timezone.now() - timedelta(days=PLATFORM_ACTIVITY_WINDOW_DAYS)
-    active_users = (
-        establishment.audit_logs.filter(created_at__gte=window_start, user__isnull=False)
-        .values('user')
-        .distinct()
-        .count()
+    gerer le service : abonnement et facturation, contacts, taille du parc (nombre de chambres
+    configurees), comptes du personnel, utilisation du logiciel et etat de la mise en route."""
+    staff = list(establishment.staff_members.select_related('user'))
+    managers = sorted(
+        [member for member in staff if member.role == StaffMember.Role.MANAGER],
+        key=lambda member: member.created_at,
     )
+    manager = managers[0] if managers else None
+    room_total = establishment.rooms.count()
+    # Activite = actions du personnel de l'hotel uniquement (pas les modifications faites depuis la
+    # console, ni les suspensions automatiques, qui ecrivent aussi dans le journal de l'hotel).
+    staff_logs = establishment.audit_logs.filter(user__hotel_staff__establishment=establishment)
+    last_activity = staff_logs.aggregate(last=Max('created_at'))['last']
+    window_start = timezone.now() - timedelta(days=PLATFORM_ACTIVITY_WINDOW_DAYS)
+    active_users = staff_logs.filter(created_at__gte=window_start).values('user').distinct().count()
     has_position = establishment.latitude is not None and establishment.longitude is not None
     setup = {
         'manager': manager is not None,
         'rooms': room_total > 0,
         # Au moins un compte en plus de celui du Manager.
-        'team': staff_total > 1,
+        'team': len(staff) > 1,
         'public_site': establishment.is_public,
         'position': has_position,
     }
@@ -5546,16 +5755,27 @@ def _platform_establishment_payload(establishment, today):
         'active_recently': bool(last_activity and last_activity >= window_start),
         'rooms': {'total': room_total},
         'staff': {
-            'total': staff_total,
-            'active': staff.filter(is_active=True).count(),
+            'total': len(staff),
+            'active': sum(1 for member in staff if member.is_active),
         },
         'active_users': active_users,
         'manager': {
             'name': manager.user.get_full_name() or manager.user.username,
             'email': manager.user.email,
         } if manager else None,
+        'managers': [
+            {
+                'id': member.id,
+                'name': member.user.get_full_name() or member.user.username,
+                'email': member.user.email,
+                'is_active': member.is_active,
+                'last_login': member.user.last_login.isoformat() if member.user.last_login else None,
+            }
+            for member in managers
+        ],
         'setup': setup,
         'setup_complete': all(setup[key] for key in ('manager', 'rooms', 'team')),
+        'billing': _platform_billing_payload(establishment, today),
     }
 
 
@@ -5580,19 +5800,30 @@ def platform_login(request):
     return JsonResponse({'token': token, 'user': _platform_user_payload(user), 'expires_in': PLATFORM_TOKEN_MAX_AGE})
 
 
+PLATFORM_SESSION_EXPIRED = 'Session expirée. Reconnectez-vous à la console.'
+
+
+def _amounts_by_currency(rows):
+    totals = {}
+    for currency, amount in rows:
+        totals[currency] = round(totals.get(currency, 0) + float(amount or 0), 2)
+    return totals
+
+
 @require_http_methods(['GET'])
 def platform_overview(request):
     user = _platform_user(request)
     if user is None:
-        return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
     today = timezone.localdate()
-    establishments = [
-        _platform_establishment_payload(item, today)
-        for item in Establishment.objects.select_related('created_by').order_by('-created_at')
-    ]
+    hotels = list(Establishment.objects.select_related('created_by', 'plan').order_by('-created_at'))
+    for hotel in hotels:
+        _enforce_billing(hotel, today)
+    establishments = [_platform_establishment_payload(item, today) for item in hotels]
     # Hotels a suivre : seuls les abonnements en cours comptent (un hotel suspendu n'utilise plus le service).
     running = [item for item in establishments if item['subscription_status'] != Establishment.SubscriptionStatus.SUSPENDED]
     month_start = today.replace(day=1)
+    collected = SubscriptionPayment.objects.filter(paid_at__gte=month_start, paid_at__lte=today)
     totals = {
         'hotels': len(establishments),
         'active': sum(1 for item in establishments if item['subscription_status'] == Establishment.SubscriptionStatus.ACTIVE),
@@ -5610,16 +5841,53 @@ def platform_overview(request):
         'active_users': sum(item['active_users'] for item in establishments),
         'setup_incomplete': sum(1 for item in running if not item['setup_complete']),
     }
+    billing = {
+        # Revenu mensuel recurrent : prix mensuel des formules des hotels au statut Actif.
+        'mrr': _amounts_by_currency(
+            (item['billing']['plan']['currency'], item['billing']['plan']['monthly_price'])
+            for item in establishments
+            if item['subscription_status'] == Establishment.SubscriptionStatus.ACTIVE and item['billing']['plan']
+        ),
+        'collected_this_month': _amounts_by_currency(collected.values_list('currency', 'amount')),
+        'payments_this_month': collected.count(),
+        'overdue': sum(1 for item in running if item['billing']['state'] == 'overdue'),
+        'due_soon': sum(1 for item in running if item['billing']['state'] == 'due_soon'),
+        'trials_ending': sum(
+            1 for item in running
+            if item['subscription_status'] == Establishment.SubscriptionStatus.TRIAL and item['billing']['state'] in ('due_soon', 'overdue')
+        ),
+        'without_plan': sum(1 for item in running if not item['billing']['plan']),
+        'suspended_for_nonpayment': sum(1 for item in establishments if item['billing']['suspended_for_nonpayment']),
+    }
     cities = (
         Establishment.objects.exclude(city='').values('city').annotate(total=Count('id')).order_by('-total', 'city')
     )
     return JsonResponse({
         'user': _platform_user_payload(user),
         'generated_at': timezone.now().isoformat(),
+        'today': today.isoformat(),
         'totals': totals,
+        'billing': billing,
+        'billing_settings': {
+            'grace_days': BILLING_GRACE_DAYS,
+            'warning_days': BILLING_WARNING_DAYS,
+            'default_trial_days': DEFAULT_TRIAL_DAYS,
+        },
+        'plans': [_plan_payload(plan) for plan in SubscriptionPlan.objects.all()],
         'cities': [{'city': row['city'], 'total': row['total']} for row in cities],
         'establishments': establishments,
     })
+
+
+def _platform_plan_from_data(data):
+    """(plan, erreur) pour une valeur plan_id recue ; plan=None quand plan_id est vide."""
+    plan_id = data.get('plan_id')
+    if plan_id in [None, '']:
+        return None, None
+    plan = SubscriptionPlan.objects.filter(id=plan_id).first() if str(plan_id).isdigit() else None
+    if plan is None:
+        return None, JsonResponse({'error': 'Formule introuvable.'}, status=400)
+    return plan, None
 
 
 @csrf_exempt
@@ -5632,7 +5900,7 @@ def platform_establishment_collection(request):
     Manager l'adresse de son espace et ses identifiants."""
     user = _platform_user(request)
     if user is None:
-        return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
     data = _payload(request)
 
     extra_fields = {}
@@ -5640,6 +5908,20 @@ def platform_establishment_collection(request):
     if status not in Establishment.SubscriptionStatus.values:
         return JsonResponse({'error': "Statut d'abonnement inconnu."}, status=400)
     extra_fields['subscription_status'] = status
+    plan, error = _platform_plan_from_data(data)
+    if error:
+        return error
+    if plan:
+        extra_fields['plan'] = plan
+    if status == Establishment.SubscriptionStatus.TRIAL:
+        try:
+            trial_ends_at = _optional_date(data.get('trial_ends_at'))
+            trial_days = int(data.get('trial_days') or DEFAULT_TRIAL_DAYS)
+        except ValueError:
+            return JsonResponse({'error': "Date de fin d'essai invalide."}, status=400)
+        if trial_days < 1 or trial_days > 365:
+            return JsonResponse({'error': "La durée d'essai doit être comprise entre 1 et 365 jours."}, status=400)
+        extra_fields['trial_ends_at'] = trial_ends_at or timezone.localdate() + timedelta(days=trial_days - 1)
     address = (data.get('address') or '').strip()
     if address:
         extra_fields['address'] = address[:240]
@@ -5676,7 +5958,7 @@ def platform_establishment_collection(request):
         new_value={'manager': staff.user.email, 'subscription_status': establishment.subscription_status},
         request=request,
     )
-    establishment = Establishment.objects.select_related('created_by').get(id=establishment.id)
+    establishment = Establishment.objects.select_related('created_by', 'plan').get(id=establishment.id)
     return JsonResponse(
         {
             'establishment': _platform_establishment_payload(establishment, timezone.localdate()),
@@ -5691,7 +5973,7 @@ def platform_establishment_collection(request):
 def platform_establishment_detail(request, slug):
     user = _platform_user(request)
     if user is None:
-        return JsonResponse({'error': 'Session expirée. Reconnectez-vous à la console.'}, status=401)
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
     establishment = get_object_or_404(Establishment, slug=slug)
     data = _payload(request)
     changes = {}
@@ -5701,6 +5983,22 @@ def platform_establishment_detail(request, slug):
             return JsonResponse({'error': "Statut d'abonnement inconnu."}, status=400)
         changes['subscription_status'] = [establishment.subscription_status, status]
         establishment.subscription_status = status
+        # Changement manuel : la suspension (ou la reactivation) est une decision de la console.
+        establishment.suspended_for_nonpayment = False
+    if 'plan_id' in data:
+        plan, error = _platform_plan_from_data(data)
+        if error:
+            return error
+        changes['plan'] = plan.name if plan else None
+        establishment.plan = plan
+    for field, label in [('trial_ends_at', "Date de fin d'essai invalide."), ('paid_until', "Date d'échéance invalide.")]:
+        if field in data:
+            try:
+                value = _optional_date(data.get(field))
+            except ValueError:
+                return JsonResponse({'error': label}, status=400)
+            setattr(establishment, field, value)
+            changes[field] = value.isoformat() if value else None
     if 'is_public' in data:
         changes['is_public'] = [establishment.is_public, bool(data.get('is_public'))]
         establishment.is_public = bool(data.get('is_public'))
@@ -5727,6 +6025,20 @@ def platform_establishment_detail(request, slug):
         changes['position'] = [str(latitude) if latitude is not None else None, str(longitude) if longitude is not None else None]
     if not changes:
         return JsonResponse({'error': 'Aucune modification reçue.'}, status=400)
+    # Un hotel actif ou en essai dont l'echeance est deja depassee du delai de grace serait
+    # resuspendu aussitot : on demande d'abord un paiement ou une nouvelle date.
+    due = _billing_due_date(establishment)
+    if (
+        establishment.subscription_status != Establishment.SubscriptionStatus.SUSPENDED
+        and due is not None
+        and timezone.localdate() >= _billing_suspension_date(due)
+    ):
+        return JsonResponse({
+            'error': (
+                f"L'échéance du {_french_date(due)} est dépassée : enregistrez un paiement ou changez la date "
+                "d'échéance avant de réactiver cet hôtel."
+            ),
+        }, status=400)
     establishment.save()
     _write_audit(
         establishment,
@@ -5738,4 +6050,273 @@ def platform_establishment_detail(request, slug):
         new_value={key: value for key, value in changes.items()},
         request=request,
     )
+    establishment = Establishment.objects.select_related('created_by', 'plan').get(id=establishment.id)
     return JsonResponse({'establishment': _platform_establishment_payload(establishment, timezone.localdate())})
+
+
+# --- Formules d'abonnement ------------------------------------------------------------------
+
+def _plan_fields_from_data(data, plan=None):
+    """Valide et applique les champs d'une formule. Renvoie une JsonResponse d'erreur ou None."""
+    plan = plan or SubscriptionPlan()
+    if plan.pk is None or 'name' in data:
+        name = (data.get('name') or '').strip()
+        if not name:
+            return JsonResponse({'error': 'Le nom de la formule est obligatoire.'}, status=400)
+        plan.name = name[:80]
+    if plan.pk is None or 'monthly_price' in data:
+        try:
+            price = Decimal(str(data.get('monthly_price')))
+        except (InvalidOperation, ValueError, TypeError):
+            return JsonResponse({'error': 'Prix mensuel invalide.'}, status=400)
+        if not price.is_finite() or price < 0:
+            return JsonResponse({'error': 'Prix mensuel invalide.'}, status=400)
+        plan.monthly_price = price.quantize(Decimal('0.01'))
+    if 'currency' in data or plan.pk is None:
+        currency = (data.get('currency') or 'USD').strip().upper()
+        if not re.fullmatch(r'[A-Z]{3}', currency):
+            return JsonResponse({'error': 'Devise invalide (code à 3 lettres, ex : USD).'}, status=400)
+        plan.currency = currency
+    if 'description' in data:
+        plan.description = (data.get('description') or '').strip()[:240]
+    if 'is_active' in data:
+        plan.is_active = bool(data.get('is_active'))
+    plan.save()
+    return plan
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def platform_plan_collection(request):
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    if request.method == 'GET':
+        return JsonResponse({'plans': [_plan_payload(plan) for plan in SubscriptionPlan.objects.all()]})
+    result = _plan_fields_from_data(_payload(request))
+    if isinstance(result, JsonResponse):
+        return result
+    return JsonResponse({'plan': _plan_payload(result)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['PATCH'])
+def platform_plan_detail(request, plan_id):
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    plan = get_object_or_404(SubscriptionPlan, id=plan_id)
+    result = _plan_fields_from_data(_payload(request), plan)
+    if isinstance(result, JsonResponse):
+        return result
+    return JsonResponse({'plan': _plan_payload(result)})
+
+
+# --- Paiements d'abonnement -----------------------------------------------------------------
+
+def _payment_period_start(establishment, today):
+    """Debut de la periode payee : suite de la periode deja payee, fin de l'essai en cours, ou aujourd'hui."""
+    status = establishment.subscription_status
+    paid_until = establishment.paid_until
+    if paid_until and paid_until >= today:
+        return paid_until + timedelta(days=1)
+    if status == Establishment.SubscriptionStatus.SUSPENDED:
+        return today
+    if paid_until:
+        # Echeance depassee mais encore dans le delai de grace : la nouvelle periode suit l'ancienne.
+        return paid_until + timedelta(days=1)
+    if status == Establishment.SubscriptionStatus.TRIAL and establishment.trial_ends_at and establishment.trial_ends_at >= today:
+        return establishment.trial_ends_at + timedelta(days=1)
+    return today
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def platform_establishment_payments(request, slug):
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    establishment = get_object_or_404(Establishment.objects.select_related('plan'), slug=slug)
+    if request.method == 'GET':
+        payments = establishment.subscription_payments.select_related('establishment', 'plan', 'recorded_by')
+        return JsonResponse({'payments': [_subscription_payment_payload(payment) for payment in payments]})
+
+    data = _payload(request)
+    today = timezone.localdate()
+    try:
+        amount = Decimal(str(data.get('amount')))
+    except (InvalidOperation, ValueError, TypeError):
+        return JsonResponse({'error': 'Montant invalide.'}, status=400)
+    if not amount.is_finite() or amount <= 0:
+        return JsonResponse({'error': 'Le montant doit être supérieur à zéro.'}, status=400)
+    method = data.get('method') or ''
+    if method not in SubscriptionPayment.Method.values:
+        return JsonResponse({'error': 'Choisissez le moyen de paiement.'}, status=400)
+    try:
+        months = 1 if data.get('months') in [None, ''] else int(data.get('months'))
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Nombre de mois invalide.'}, status=400)
+    if months < 1 or months > MAX_PAYMENT_MONTHS:
+        return JsonResponse({'error': f'Le nombre de mois doit être compris entre 1 et {MAX_PAYMENT_MONTHS}.'}, status=400)
+    try:
+        paid_at = _optional_date(data.get('paid_at')) or today
+        period_start = _optional_date(data.get('period_start')) or _payment_period_start(establishment, today)
+    except ValueError:
+        return JsonResponse({'error': 'Date invalide.'}, status=400)
+    if paid_at > today:
+        return JsonResponse({'error': 'La date de paiement ne peut pas être dans le futur.'}, status=400)
+    plan = establishment.plan
+    currency = (data.get('currency') or (plan.currency if plan else 'USD')).strip().upper()
+    if not re.fullmatch(r'[A-Z]{3}', currency):
+        return JsonResponse({'error': 'Devise invalide (code à 3 lettres, ex : USD).'}, status=400)
+    period_end = _add_months(period_start, months) - timedelta(days=1)
+
+    previous_status = establishment.subscription_status
+    with transaction.atomic():
+        payment = SubscriptionPayment.objects.create(
+            establishment=establishment,
+            plan=plan,
+            receipt_number=f'TMP-{secrets.token_hex(8)}',
+            amount=amount.quantize(Decimal('0.01')),
+            currency=currency,
+            method=method,
+            reference=(data.get('reference') or '').strip()[:120],
+            months=months,
+            period_start=period_start,
+            period_end=period_end,
+            paid_at=paid_at,
+            note=(data.get('note') or '').strip()[:240],
+            recorded_by=user,
+        )
+        payment.receipt_number = f'DH-{paid_at.year}-{payment.id:05d}'
+        payment.save(update_fields=['receipt_number'])
+
+        if establishment.paid_until is None or period_end > establishment.paid_until:
+            establishment.paid_until = period_end
+        if previous_status == Establishment.SubscriptionStatus.TRIAL:
+            establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
+        elif previous_status == Establishment.SubscriptionStatus.SUSPENDED and (
+            establishment.suspended_for_nonpayment or data.get('reactivate')
+        ):
+            establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
+            establishment.suspended_for_nonpayment = False
+        establishment.save(update_fields=['paid_until', 'subscription_status', 'suspended_for_nonpayment'])
+        _write_audit(
+            establishment,
+            user,
+            AuditLog.Action.PAYMENT,
+            'SubscriptionPayment',
+            f'Paiement d\'abonnement {payment.receipt_number} enregistré depuis la console',
+            payment.id,
+            old_value={'subscription_status': previous_status},
+            new_value={
+                'amount': str(payment.amount),
+                'currency': payment.currency,
+                'period_end': period_end.isoformat(),
+                'subscription_status': establishment.subscription_status,
+            },
+            request=request,
+        )
+    establishment = Establishment.objects.select_related('created_by', 'plan').get(id=establishment.id)
+    payment = SubscriptionPayment.objects.select_related('establishment', 'plan', 'recorded_by').get(id=payment.id)
+    return JsonResponse(
+        {
+            'payment': _subscription_payment_payload(payment),
+            'establishment': _platform_establishment_payload(establishment, today),
+        },
+        status=201,
+    )
+
+
+@require_http_methods(['GET'])
+def platform_payment_collection(request):
+    """Derniers paiements d'abonnement recus, tous hotels confondus."""
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    payments = SubscriptionPayment.objects.select_related('establishment', 'plan', 'recorded_by')[:100]
+    return JsonResponse({'payments': [_subscription_payment_payload(payment) for payment in payments]})
+
+
+# --- Outils de support ----------------------------------------------------------------------
+
+TEMPORARY_PASSWORD_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+
+def _temporary_password(length=10):
+    return ''.join(secrets.choice(TEMPORARY_PASSWORD_ALPHABET) for _ in range(length))
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def platform_reset_manager_password(request, slug, staff_id):
+    """Nouveau mot de passe provisoire pour un Manager de l'hotel. Ferme toutes ses sessions
+    ouvertes. Le mot de passe n'est renvoye qu'une fois (jamais stocke en clair ni journalise)."""
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    establishment = get_object_or_404(Establishment, slug=slug)
+    staff = get_object_or_404(
+        StaffMember.objects.select_related('user'),
+        id=staff_id,
+        establishment=establishment,
+        role=StaffMember.Role.MANAGER,
+    )
+    data = _payload(request)
+    password = (data.get('password') or '').strip() or _temporary_password()
+    if len(password) < 8:
+        return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
+    staff.user.set_password(password)
+    staff.user.save(update_fields=['password'])
+    # Le changement de mot de passe invalide deja les sessions Django (cookie) ; on supprime en plus
+    # les jetons d'onglet X-Staff-Token du Manager.
+    closed_sessions, _ = StaffSessionToken.objects.filter(staff=staff).delete()
+    _write_audit(
+        establishment,
+        user,
+        AuditLog.Action.UPDATE,
+        'StaffMember',
+        f'Mot de passe de {staff.user.get_full_name() or staff.user.email} réinitialisé par le support Digit.Hotels',
+        staff.id,
+        request=request,
+    )
+    return JsonResponse({
+        'manager': {
+            'id': staff.id,
+            'name': staff.user.get_full_name() or staff.user.username,
+            'email': staff.user.email,
+        },
+        'password': password,
+        'login_path': f'/{establishment.slug}/admin',
+        'sessions_closed': closed_sessions,
+    })
+
+
+@require_http_methods(['GET'])
+def platform_establishment_logins(request, slug):
+    """Historique des connexions et deconnexions du personnel de l'hotel (aucune donnee metier)."""
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    establishment = get_object_or_404(Establishment, slug=slug)
+    logs = (
+        establishment.audit_logs.filter(
+            action__in=[AuditLog.Action.LOGIN, AuditLog.Action.LOGOUT],
+            user__hotel_staff__establishment=establishment,
+        )
+        .select_related('user', 'user__hotel_staff')[:80]
+    )
+    entries = []
+    for log in logs:
+        staff = log.user.hotel_staff
+        entries.append({
+            'id': log.id,
+            'at': log.created_at.isoformat(),
+            'action': log.action,
+            'action_label': 'Connexion' if log.action == AuditLog.Action.LOGIN else 'Déconnexion',
+            'name': log.user.get_full_name() or log.user.username,
+            'email': log.user.email,
+            'role_label': staff.get_role_display(),
+            'ip_address': log.ip_address,
+        })
+    return JsonResponse({'logins': entries})

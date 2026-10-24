@@ -35,6 +35,21 @@ class Establishment(models.Model):
         blank=True,
         related_name='created_establishments',
     )
+    # Facturation de l'abonnement au SaaS (geree depuis la console de la plateforme).
+    plan = models.ForeignKey(
+        'SubscriptionPlan',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='establishments',
+    )
+    # Dernier jour de la periode d'essai (statut Essai).
+    trial_ends_at = models.DateField(null=True, blank=True)
+    # Dernier jour couvert par les paiements (statut Actif). Vide = aucune echeance suivie.
+    paid_until = models.DateField(null=True, blank=True)
+    # Vrai quand la suspension a ete declenchee automatiquement faute de paiement : un paiement
+    # enregistre ensuite reactive l'hotel. Une suspension manuelle, elle, reste en place.
+    suspended_for_nonpayment = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -1227,3 +1242,60 @@ class PurchaseOrderLine(models.Model):
 
     def __str__(self):
         return f'{self.purchase_order.order_number} - {self.product.name}'
+
+
+class SubscriptionPlan(models.Model):
+    """Formule d'abonnement au SaaS (Basique, Pro...), geree depuis la console de la plateforme."""
+
+    name = models.CharField(max_length=80)
+    monthly_price = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=3, default='USD')
+    description = models.CharField(max_length=240, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('monthly_price', 'name')
+
+    def __str__(self):
+        return f'{self.name} ({self.monthly_price} {self.currency}/mois)'
+
+
+class SubscriptionPayment(models.Model):
+    """Paiement d'abonnement recu d'un hotel. Chaque paiement prolonge `Establishment.paid_until`
+    du nombre de mois payes et porte un numero de recu unique."""
+
+    class Method(models.TextChoices):
+        MOBILE_MONEY = 'mobile_money', 'Mobile Money'
+        CASH = 'cash', 'Especes'
+        BANK_TRANSFER = 'bank_transfer', 'Virement bancaire'
+        CARD = 'card', 'Carte bancaire'
+        OTHER = 'other', 'Autre'
+
+    # PROTECT : un paiement est une piece comptable, il ne disparait jamais avec l'hotel.
+    establishment = models.ForeignKey(Establishment, on_delete=models.PROTECT, related_name='subscription_payments')
+    plan = models.ForeignKey(SubscriptionPlan, on_delete=models.SET_NULL, null=True, blank=True, related_name='payments')
+    receipt_number = models.CharField(max_length=32, unique=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=3, default='USD')
+    method = models.CharField(max_length=20, choices=Method.choices)
+    reference = models.CharField(max_length=120, blank=True)
+    months = models.PositiveSmallIntegerField(default=1)
+    period_start = models.DateField()
+    period_end = models.DateField()
+    paid_at = models.DateField()
+    note = models.CharField(max_length=240, blank=True)
+    recorded_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='recorded_subscription_payments',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-paid_at', '-id')
+
+    def __str__(self):
+        return f'{self.receipt_number} - {self.establishment.name} - {self.amount} {self.currency}'

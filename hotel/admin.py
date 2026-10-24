@@ -1,11 +1,11 @@
 from django.contrib import admin
 
-from .models import Establishment, Guest, Reservation, Room, RoomCategory, StaffMember
+from .models import Establishment, Guest, Reservation, Room, RoomCategory, StaffMember, SubscriptionPayment, SubscriptionPlan
 
 
 @admin.register(Establishment)
 class EstablishmentAdmin(admin.ModelAdmin):
-    list_display = ('name', 'slug', 'subscription_status', 'default_currency', 'local_currency')
+    list_display = ('name', 'slug', 'subscription_status', 'plan', 'trial_ends_at', 'paid_until', 'default_currency')
     search_fields = ('name', 'slug', 'city')
     prepopulated_fields = {'slug': ('name',)}
 
@@ -32,3 +32,15 @@ class StaffMemberAdmin(admin.ModelAdmin):
     list_display = ('user', 'establishment', 'role', 'is_active')
     list_filter = ('establishment', 'role', 'is_active')
     search_fields = ('user__email', 'user__first_name', 'user__last_name', 'establishment__name')
+
+
+@admin.register(SubscriptionPlan)
+class SubscriptionPlanAdmin(admin.ModelAdmin):
+    list_display = ('name', 'monthly_price', 'currency', 'is_active')
+
+
+@admin.register(SubscriptionPayment)
+class SubscriptionPaymentAdmin(admin.ModelAdmin):
+    list_display = ('receipt_number', 'establishment', 'amount', 'currency', 'method', 'paid_at', 'period_start', 'period_end')
+    list_filter = ('method', 'currency')
+    search_fields = ('receipt_number', 'establishment__name', 'reference')
