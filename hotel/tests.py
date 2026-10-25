@@ -2142,7 +2142,7 @@ class MultiCurrencyBillingTests(TestCase):
         self.assertEqual(summary['payment_total'], 2.0)
 
 
-from .models import Notification, StockMovement  # noqa: E402
+from .models import Notification, PurchaseRequest, StockMovement  # noqa: E402
 
 
 class KitchenQueueTests(TestCase):
@@ -2309,6 +2309,21 @@ class KitchenDishTests(KitchenQueueTests):
         response = client.post(url, data=json.dumps({'action': 'request', 'item_name': 'Riz 25 kg', 'quantity': 2, 'reason': 'Stock bas'}), content_type='application/json', HTTP_X_STAFF_TOKEN=self.kitchen_token)
         self.assertEqual(response.status_code, 201, response.content)
         self.assertEqual(response.json()['purchase_requests'][0]['item_name'], 'Riz 25 kg')
+
+        # La Direction est prevenue avec un lien direct vers la demande ; un refus motive revient
+        # au cuisinier avec son motif.
+        purchase = PurchaseRequest.objects.get(item_name='Riz 25 kg')
+        self.assertTrue(Notification.objects.filter(title='Nouvelle demande d achat', action_link=f'purchase_request:{purchase.id}').exists())
+        response = client.patch(
+            reverse('purchase_request_collection'),
+            data=json.dumps({'request_id': purchase.id, 'status': 'rejected', 'reviewed_note': 'Deja en reserve'}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        decision = Notification.objects.get(recipient__email='chef@cuisine.test', title__startswith='Demande achat')
+        self.assertIn('Motif : Deja en reserve', decision.message)
+        self.assertEqual(decision.action_link, f'purchase_request:{purchase.id}')
 
     def test_ready_time_is_recorded_for_the_report(self):
         order = PosOrder.objects.create(

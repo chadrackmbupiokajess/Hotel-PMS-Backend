@@ -3707,7 +3707,14 @@ def management_dashboard(request):
     approvals = establishment.manager_approvals.select_related('reservation', 'reservation__guest', 'reservation__room', 'requested_by', 'reviewed_by')[:30]
     suppliers = establishment.suppliers.all()
     purchase_orders = establishment.purchase_orders.select_related('supplier', 'created_by').prefetch_related('lines__product')[:30]
-    purchase_requests = establishment.purchase_requests.select_related('requested_by', 'reviewed_by')[:30]
+    # Toutes les demandes en attente (a traiter par le Manager), puis les 30 dernieres traitees.
+    # L'ordre par defaut (statut alphabetique) placait « approved » avant « pending » : au-dela de
+    # 30 demandes, une demande en attente pouvait disparaitre du tableau de bord.
+    purchase_requests = list(
+        establishment.purchase_requests.filter(status=PurchaseRequest.Status.PENDING).select_related('requested_by', 'reviewed_by').order_by('-requested_at')
+    ) + list(
+        establishment.purchase_requests.exclude(status=PurchaseRequest.Status.PENDING).select_related('requested_by', 'reviewed_by').order_by('-requested_at')[:30]
+    )
     pos_orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')[:20]
     cash_closures = establishment.cash_closures.select_related('validated_by')[:12]
     return JsonResponse(
@@ -4557,7 +4564,7 @@ def kitchen_stock_collection(request):
 
     def listing(status=201 if request.method == 'POST' else 200):
         movements = StockMovement.objects.filter(product__in=items).select_related('product').order_by('-created_at')[:30]
-        requests = establishment.purchase_requests.filter(service=PurchaseRequest.Service.RESTAURANT).select_related('requested_by', 'reviewed_by')[:20]
+        requests = establishment.purchase_requests.filter(service=PurchaseRequest.Service.RESTAURANT).select_related('requested_by', 'reviewed_by').order_by('-requested_at')[:20]
         return JsonResponse({
             'items': [_stock_product_payload(item) for item in items],
             'movements': [_stock_movement_payload(movement) for movement in movements],
@@ -4616,7 +4623,10 @@ def kitchen_stock_collection(request):
             requested_by=request.user,
         )
         _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseRequest', f'Demande achat cuisine : {item_name}', purchase_request.id, request=request)
-        _notify(establishment, 'Nouvelle demande d achat', f'Cuisine - {item_name} ({quantity})', Notification.NotificationType.STOCK, Notification.Priority.HIGH)
+        _notify(
+            establishment, 'Nouvelle demande d achat', f'Cuisine - {item_name} ({quantity})',
+            Notification.NotificationType.STOCK, Notification.Priority.HIGH, action_link=f'purchase_request:{purchase_request.id}',
+        )
         return listing()
 
     return JsonResponse({'error': 'Action inconnue.'}, status=400)
@@ -5106,11 +5116,23 @@ def purchase_request_collection(request):
             return JsonResponse({'error': 'Décision d achat invalide.'}, status=400)
         purchase_request.status = status
         purchase_request.reviewed_by = request.user
-        purchase_request.reviewed_note = (data.get('reviewed_note') or '').strip()
+        purchase_request.reviewed_note = (data.get('reviewed_note') or '').strip()[:240]
         purchase_request.reviewed_at = timezone.now()
         purchase_request.save(update_fields=['status', 'reviewed_by', 'reviewed_note', 'reviewed_at'])
         _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'PurchaseRequest', f'Demande achat {purchase_request.get_status_display()}: {purchase_request.item_name}', purchase_request.id, request=request)
-        _notify(establishment, f'Demande achat {purchase_request.get_status_display().lower()}', f'{purchase_request.get_service_display()} - {purchase_request.item_name}', Notification.NotificationType.STOCK, Notification.Priority.NORMAL, purchase_request.requested_by)
+        # Le demandeur voit la decision et, en cas de refus, le motif donne par la Direction.
+        decision_message = f'{purchase_request.get_service_display()} - {purchase_request.item_name}'
+        if purchase_request.reviewed_note:
+            decision_message += f' - Motif : {purchase_request.reviewed_note}'
+        _notify(
+            establishment,
+            f'Demande achat {purchase_request.get_status_display().lower()}',
+            decision_message,
+            Notification.NotificationType.STOCK,
+            Notification.Priority.NORMAL,
+            purchase_request.requested_by,
+            action_link=f'purchase_request:{purchase_request.id}',
+        )
         return JsonResponse({'purchase_request': _purchase_request_payload(purchase_request)})
 
     service = data.get('service')
@@ -5136,7 +5158,10 @@ def purchase_request_collection(request):
         requested_by=request.user,
     )
     _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseRequest', f'Demande achat creee: {item_name}', purchase_request.id, request=request)
-    _notify(establishment, 'Nouvelle demande d achat', f'{purchase_request.get_service_display()} - {item_name}', Notification.NotificationType.STOCK, Notification.Priority.HIGH)
+    _notify(
+        establishment, 'Nouvelle demande d achat', f'{purchase_request.get_service_display()} - {item_name}',
+        Notification.NotificationType.STOCK, Notification.Priority.HIGH, action_link=f'purchase_request:{purchase_request.id}',
+    )
     return JsonResponse({'purchase_request': _purchase_request_payload(purchase_request)}, status=201)
 
 
