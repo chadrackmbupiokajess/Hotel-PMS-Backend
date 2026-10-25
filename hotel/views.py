@@ -3488,6 +3488,31 @@ def manager_period_finance(request):
     paid_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]
     cash_folio_services = [FolioCharge.Service.DEPOSIT, FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND]
 
+    default_currency = (establishment.default_currency or 'USD').strip().upper()
+    tax_factor = Decimal('1') + (Decimal(str(establishment.tax_rate or 0)) / Decimal('100'))
+    service_keys = ('accommodation', 'restaurant', 'bar', 'laundry')
+    pos_service_keys = ('restaurant', 'bar', 'laundry')
+
+    def _to_default(amount, currency):
+        # Tous les totaux de ce tableau de bord sont exprimes dans la devise principale de
+        # l'hotel : un paiement ou un ticket saisi en devise locale (ex : 3500 CDF) ne doit
+        # jamais etre additionne tel quel a des USD.
+        try:
+            return _convert_money(amount or 0, currency or default_currency, default_currency, establishment)
+        except CurrencyConversionError:
+            return Decimal(str(amount or 0))
+
+    def _local_date(value):
+        return timezone.localtime(value).date() if timezone.is_aware(value) else value.date()
+
+    def _folio_cash_lines(date_from, date_to):
+        return FolioCharge.objects.filter(
+            reservation__establishment=establishment,
+            created_at__date__gte=date_from,
+            created_at__date__lte=date_to,
+            service__in=cash_folio_services,
+        )
+
     def _folio_cash_collected(date_from, date_to):
         # Argent reellement encaisse a la reception sur les notes clients (acomptes a l'arrivee
         # + tout paiement ulterieur, y compris le reglement d'une note "room charge" au depart),
@@ -3497,26 +3522,94 @@ def manager_period_finance(request):
         # (`folio_charge_collection`) n'etait jamais repris dans aucun total du tableau de bord.
         if not date_from or not date_to:
             return 0.0
-        charges = FolioCharge.objects.filter(
-            reservation__establishment=establishment,
-            created_at__date__gte=date_from,
-            created_at__date__lte=date_to,
-            service__in=cash_folio_services,
-        )
         collected = Decimal('0')
-        for row in charges.values('service').annotate(total=Sum('amount')):
-            amount = row['total'] or Decimal('0')
+        for row in _folio_cash_lines(date_from, date_to).values('service', 'currency').annotate(total=Sum('amount')):
+            amount = _to_default(row['total'], row['currency'])
             if row['service'] == FolioCharge.Service.REFUND:
                 collected -= amount
             else:
                 collected += amount
-        return float(collected)
+        return float(_money(collected))
+
+    def _folio_cash_by_service(date_from, date_to):
+        # Ventilation de ce meme argent encaisse a la reception entre ce qu'il a reellement
+        # regle : la nuitee (Hebergement) ou les consommations Restaurant/Bar/Blanchisserie
+        # transferees sur la chambre. Sans ca, quand un client reglait sa note au depart, ses
+        # consommations room-service tombaient entierement dans "Hebergement" et le Restaurant
+        # et le Bar affichaient 0 alors que le client avait bien commande.
+        # Regle (premier facture, premier regle) : chaque acompte/paiement de la note couvre
+        # d'abord l'hebergement, puis les consommations dans l'ordre ou elles ont ete ajoutees
+        # (TVA comprise) ; un trop-percu reste en Hebergement ; un remboursement annule les
+        # derniers montants affectes. Seuls les encaissements dates dans la periode comptent,
+        # mais l'ordre de reglement tient compte de tout l'historique de la note.
+        result = {key: Decimal('0') for key in service_keys}
+        if not date_from or not date_to:
+            return result
+        reservation_ids = set(_folio_cash_lines(date_from, date_to).values_list('reservation_id', flat=True))
+        if not reservation_ids:
+            return result
+        reservations = Reservation.objects.filter(id__in=reservation_ids).prefetch_related('folio_charges')
+        for reservation in reservations:
+            lines = sorted(reservation.folio_charges.all(), key=lambda line: (line.created_at, line.id))
+            accommodation = (_reservation_rate(reservation) * _reservation_nights(reservation)) - reservation.discount
+            billed = [['accommodation', max(_to_default(accommodation, reservation.currency), Decimal('0')) * tax_factor]]
+            for line in lines:
+                if line.service in cash_folio_services:
+                    continue
+                key = line.service if line.service in service_keys else 'accommodation'
+                billed.append([key, max(_to_default(line.amount, line.currency), Decimal('0')) * tax_factor])
+            cursor = 0
+            allocations = []  # pile [index_facture ou None, cle, montant] pour annuler en cas de remboursement
+            for line in lines:
+                if line.service not in cash_folio_services:
+                    continue
+                amount = _to_default(line.amount, line.currency)
+                in_range = date_from <= _local_date(line.created_at) <= date_to
+                if line.service == FolioCharge.Service.REFUND:
+                    remaining = amount
+                    while remaining > 0 and allocations:
+                        index, key, allocated = allocations[-1]
+                        taken = min(remaining, allocated)
+                        if index is not None:
+                            billed[index][1] += taken
+                            cursor = min(cursor, index)
+                        if in_range:
+                            result[key] -= taken
+                        remaining -= taken
+                        if taken >= allocated:
+                            allocations.pop()
+                        else:
+                            allocations[-1][2] = allocated - taken
+                    if remaining > 0 and in_range:
+                        result['accommodation'] -= remaining
+                    continue
+                remaining = amount
+                while remaining > 0 and cursor < len(billed):
+                    capacity = billed[cursor][1]
+                    if capacity <= 0:
+                        cursor += 1
+                        continue
+                    taken = min(remaining, capacity)
+                    billed[cursor][1] = capacity - taken
+                    key = billed[cursor][0]
+                    allocations.append([cursor, key, taken])
+                    if in_range:
+                        result[key] += taken
+                    remaining -= taken
+                if remaining > 0:
+                    allocations.append([None, 'accommodation', remaining])
+                    if in_range:
+                        result['accommodation'] += remaining
+        return result
 
     def _totals_for_range(date_from, date_to):
         empty = {
             'restaurant': 0.0, 'bar': 0.0, 'laundry': 0.0, 'total': 0.0,
             'paid_total': 0.0, 'room_charged_total': 0.0, 'orders_count': 0,
             'folio_collected': 0.0, 'cash_collected_total': 0.0,
+            'collected_by_service': {key: 0.0 for key in service_keys},
+            'sales_by_service': {key: 0.0 for key in pos_service_keys},
+            'room_charged_by_service': {key: 0.0 for key in pos_service_keys},
         }
         if not date_from or not date_to:
             return empty
@@ -3525,21 +3618,50 @@ def manager_period_finance(request):
             created_at__date__lte=date_to,
             status__in=paid_statuses,
         )
-        paid_orders = orders.filter(status=PosOrder.Status.PAID)
         totals = dict(empty)
-        # Repartition Restaurant/Bar/Blanchisserie : uniquement les commandes reellement
-        # encaissees sur le moment (payees en especes/carte), pas les room-charges - une
+        paid_by_service = {key: Decimal('0') for key in pos_service_keys}
+        sales_by_service = {key: Decimal('0') for key in pos_service_keys}
+        room_charged_by_service = {key: Decimal('0') for key in pos_service_keys}
+        paid_total = Decimal('0')
+        room_charged_total = Decimal('0')
+        room_charged_statuses = {PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED}
+        for row in orders.values('service', 'status', 'currency').annotate(net=Sum(POS_NET_AMOUNT), gross=Sum('total_amount')):
+            net = _to_default(row['net'], row['currency'])
+            service = row['service']
+            if row['status'] == PosOrder.Status.PAID:
+                paid_total += net
+                if service in paid_by_service:
+                    paid_by_service[service] += net
+            elif row['status'] in room_charged_statuses:
+                room_charged_total += _to_default(row['gross'], row['currency'])
+                if service in room_charged_by_service:
+                    room_charged_by_service[service] += net
+            if service in sales_by_service:
+                sales_by_service[service] += net
+        # Repartition Restaurant/Bar/Blanchisserie (champs historiques) : uniquement les commandes
+        # reellement encaissees sur le moment (payees en especes/carte), pas les room-charges - une
         # room-charge est une dette ajoutee a la note du client, pas encore de l'argent recu ;
-        # elle est comptee plus bas (folio_collected) le jour ou le client regle sa note.
-        for row in paid_orders.values('service').annotate(total=Sum(POS_NET_AMOUNT)):
-            if row['service'] in ('restaurant', 'bar', 'laundry'):
-                totals[row['service']] = float(row['total'] or 0)
+        # elle est comptee plus bas (folio_collected) le jour ou le client regle sa note, et
+        # `collected_by_service` la rattache alors a son vrai service.
+        for key in pos_service_keys:
+            totals[key] = float(_money(paid_by_service[key]))
         totals['total'] = totals['restaurant'] + totals['bar'] + totals['laundry']
-        totals['paid_total'] = float(paid_orders.aggregate(total=Sum(POS_NET_AMOUNT))['total'] or 0)
-        totals['room_charged_total'] = float(orders.filter(status__in=[PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]).aggregate(total=Sum('total_amount'))['total'] or 0)
+        totals['paid_total'] = float(_money(paid_total))
+        totals['room_charged_total'] = float(_money(room_charged_total))
         totals['orders_count'] = orders.count()
         totals['folio_collected'] = _folio_cash_collected(date_from, date_to)
         totals['cash_collected_total'] = totals['paid_total'] + totals['folio_collected']
+        # Chiffre d'affaires encaisse ventile par service : ventes payees sur le moment + part
+        # des encaissements de la reception qui regle des consommations de ce service. La somme
+        # des 4 postes vaut exactement cash_collected_total (le reste d'arrondi va en Hebergement).
+        folio_split = _folio_cash_by_service(date_from, date_to)
+        collected = {key: _money(folio_split[key] + paid_by_service.get(key, Decimal('0'))) for key in pos_service_keys}
+        collected['accommodation'] = _money(Decimal(str(totals['cash_collected_total'])) - sum(collected.values(), Decimal('0')))
+        totals['collected_by_service'] = {key: float(collected[key]) for key in service_keys}
+        # Ventes par service (comptabilite d'engagement) : tout ce qui a ete vendu sur la periode,
+        # paye sur le moment OU transfere sur la note chambre (room-service compris).
+        totals['sales_by_service'] = {key: float(_money(sales_by_service[key])) for key in pos_service_keys}
+        totals['room_charged_by_service'] = {key: float(_money(room_charged_by_service[key])) for key in pos_service_keys}
         return totals
 
     current_totals = _totals_for_range(current_from, current_to)
@@ -3564,7 +3686,7 @@ def manager_period_finance(request):
             created_at__date__gte=current_from,
             created_at__date__lte=current_to,
             status=PosOrder.Status.PAID,
-        ).values('created_at', 'total_amount', 'refunded_amount')
+        ).values('created_at', 'total_amount', 'refunded_amount', 'currency')
     )
     bucket_folio_charges = list(
         FolioCharge.objects.filter(
@@ -3572,7 +3694,7 @@ def manager_period_finance(request):
             created_at__date__gte=current_from,
             created_at__date__lte=current_to,
             service__in=cash_folio_services,
-        ).values('created_at', 'amount', 'service')
+        ).values('created_at', 'amount', 'service', 'currency')
     )
     buckets = []
     for index in range(bucket_count):
@@ -3584,20 +3706,20 @@ def manager_period_finance(request):
             created_at = order['created_at']
             order_date = timezone.localtime(created_at).date() if timezone.is_aware(created_at) else created_at.date()
             if bucket_start <= order_date <= bucket_end:
-                bucket_service_total += float((order['total_amount'] or 0) - (order['refunded_amount'] or 0))
+                bucket_service_total += float(_money(_to_default((order['total_amount'] or 0) - (order['refunded_amount'] or 0), order['currency'])))
                 bucket_orders_count += 1
         bucket_folio_total = Decimal('0')
         for charge in bucket_folio_charges:
             created_at = charge['created_at']
             charge_date = timezone.localtime(created_at).date() if timezone.is_aware(created_at) else created_at.date()
             if bucket_start <= charge_date <= bucket_end:
-                amount = charge['amount'] or Decimal('0')
+                amount = _to_default(charge['amount'] or Decimal('0'), charge['currency'])
                 bucket_folio_total += -amount if charge['service'] == FolioCharge.Service.REFUND else amount
         buckets.append({
             'start': bucket_start.isoformat(),
             'service_revenue': bucket_service_total,
-            'folio_collected': float(bucket_folio_total),
-            'cash_collected': bucket_service_total + float(bucket_folio_total),
+            'folio_collected': float(_money(bucket_folio_total)),
+            'cash_collected': bucket_service_total + float(_money(bucket_folio_total)),
             'orders_count': bucket_orders_count,
         })
 

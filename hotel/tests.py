@@ -2141,6 +2141,42 @@ class MultiCurrencyBillingTests(TestCase):
         self.assertEqual(summary['service_total'], 1.0)
         self.assertEqual(summary['payment_total'], 2.0)
 
+    def test_period_finance_splits_collected_money_by_service(self):
+        # Une consommation Bar transferee sur la chambre puis reglee a la Reception doit compter
+        # en Bar (et non en Hebergement), et un ticket en CDF ne doit pas compter comme des USD.
+        self.hotel.tax_rate = Decimal('0')
+        self.hotel.save(update_fields=['tax_rate'])
+        FolioCharge.objects.create(
+            reservation=self.reservation, service=FolioCharge.Service.DEPOSIT,
+            description='Acompte', amount=Decimal('50'), currency='USD',
+        )
+        room_charge = self.pos_ticket(
+            [{'product_id': self.coca.id, 'product_name': 'Coca', 'quantity': 2, 'unit_price': 3500}],
+            customer_type='room', payment_method='room_charge', reservation_id=self.reservation.id,
+        )
+        self.assertEqual(room_charge.status_code, 201, room_charge.content)
+        cash_ticket = self.pos_ticket([{'product_id': self.coca.id, 'product_name': 'Coca', 'quantity': 1, 'unit_price': 3500}])
+        self.assertEqual(cash_ticket.status_code, 201, cash_ticket.content)
+        FolioCharge.objects.create(
+            reservation=self.reservation, service=FolioCharge.Service.PAYMENT,
+            description='Reglement de la note', amount=Decimal('7000'), currency='CDF',
+        )
+        today = timezone.localdate().isoformat()
+        response = self.client.get(
+            reverse('manager_period_finance'),
+            {'from': today, 'to': today},
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        current = response.json()['current']
+        self.assertEqual(current['folio_collected'], 52.5)
+        self.assertEqual(current['paid_total'], 1.25)
+        self.assertEqual(current['cash_collected_total'], 53.75)
+        self.assertEqual(current['collected_by_service'], {'accommodation': 50.0, 'restaurant': 0.0, 'bar': 3.75, 'laundry': 0.0})
+        self.assertEqual(current['sales_by_service']['bar'], 3.75)
+        self.assertEqual(current['room_charged_by_service']['bar'], 2.5)
+        self.assertEqual(sum(current['collected_by_service'].values()), current['cash_collected_total'])
+
 
 from .models import Notification, PurchaseRequest, StockMovement  # noqa: E402
 
