@@ -21,9 +21,19 @@ def hotel_group_name(establishment_id):
     return f'hotel-{establishment_id}'
 
 
-def broadcast_hotel_event(establishment_id, *topics):
+def guest_group_name(reservation_id):
+    """Onglets ouverts par le client d'UN sejour (page « commande en chambre »)."""
+    return f'guest-{reservation_id}'
+
+
+def hotel_guests_group_name(establishment_id):
+    """Tous les clients connectes d'un hotel : seulement pour le menu (produits disponibles)."""
+    return f'guests-{establishment_id}'
+
+
+def _broadcast(group_name, topics, log_label):
     topics = sorted({topic for topic in topics if topic})
-    if not establishment_id or not topics:
+    if not topics:
         return
 
     def send():
@@ -35,11 +45,29 @@ def broadcast_hotel_event(establishment_id, *topics):
             layer = get_channel_layer()
             if layer is None:
                 return
-            async_to_sync(layer.group_send)(
-                hotel_group_name(establishment_id),
-                {'type': 'hotel.event', 'topics': topics},
-            )
+            async_to_sync(layer.group_send)(group_name, {'type': 'hotel.event', 'topics': topics})
         except Exception:  # noqa: BLE001 - le temps reel ne doit jamais casser une requete
-            logger.warning('Diffusion temps reel impossible (hotel %s, %s)', establishment_id, topics, exc_info=True)
+            logger.warning('Diffusion temps reel impossible (%s, %s)', log_label, topics, exc_info=True)
 
     transaction.on_commit(send)
+
+
+def broadcast_hotel_event(establishment_id, *topics):
+    if not establishment_id:
+        return
+    _broadcast(hotel_group_name(establishment_id), topics, f'hotel {establishment_id}')
+
+
+def broadcast_guest_event(reservation_id, *topics):
+    """Previent le client d'un sejour (ex : sa commande passe « Prete »). Comme pour le personnel,
+    seul un sujet est envoye ("orders", "requests", "stay") : la page relit ses donnees par l'API
+    habituelle, protegee par le numero de chambre et le code d'acces."""
+    if not reservation_id:
+        return
+    _broadcast(guest_group_name(reservation_id), topics, f'sejour {reservation_id}')
+
+
+def broadcast_hotel_guests_event(establishment_id, *topics):
+    if not establishment_id:
+        return
+    _broadcast(hotel_guests_group_name(establishment_id), topics, f'clients hotel {establishment_id}')

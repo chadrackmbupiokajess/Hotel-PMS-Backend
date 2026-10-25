@@ -2140,3 +2140,167 @@ class MultiCurrencyBillingTests(TestCase):
         summary = _folio_summary(self.reservation)
         self.assertEqual(summary['service_total'], 1.0)
         self.assertEqual(summary['payment_total'], 2.0)
+
+
+from .models import Notification  # noqa: E402
+
+
+class KitchenQueueTests(TestCase):
+    """File Cuisine : une commande Restaurant passee depuis la chambre y apparait des son envoi."""
+
+    def setUp(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({'name': 'Hotel Cuisine', 'manager_name': 'Max Manager', 'manager_email': 'max@cuisine.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        self.manager_token = response.json()['token']
+        self.hotel = Establishment.objects.get(slug='hotelcuisine')
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({'name': 'Chef', 'email': 'chef@cuisine.test', 'password': 'password123', 'role': StaffMember.Role.KITCHEN}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+        login = self.client_class().post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': 'chef@cuisine.test', 'password': 'password123', 'hotel_slug': 'hotelcuisine'}),
+            content_type='application/json',
+        )
+        self.kitchen_token = login.json()['token']
+        category = RoomCategory.objects.create(establishment=self.hotel, name='Standard', nightly_rate=50)
+        room = Room.objects.create(establishment=self.hotel, category=category, number='102')
+        guest = Guest.objects.create(establishment=self.hotel, full_name='Client Cuisine')
+        today = timezone.localdate()
+        Reservation.objects.create(
+            establishment=self.hotel, guest=guest, room=room, arrival_date=today, departure_date=today + timedelta(days=1),
+            nightly_rate=50, status=Reservation.ReservationStatus.CHECKED_IN, guest_access_code='KITCH1',
+        )
+        self.dish = StockProduct.objects.create(
+            establishment=self.hotel, name='Poulet braise', zone=StockProduct.Zone.RESTAURANT, quantity=10, unit_cost=Decimal('15'),
+        )
+
+    def kitchen(self, method='get', **payload):
+        if method == 'get':
+            return self.client_class().get(reverse('kitchen_ticket_collection'), HTTP_X_STAFF_TOKEN=self.kitchen_token)
+        return self.client_class().patch(
+            reverse('kitchen_ticket_collection'), data=json.dumps(payload), content_type='application/json', HTTP_X_STAFF_TOKEN=self.kitchen_token,
+        )
+
+    def test_guest_order_reaches_kitchen_immediately_and_kitchen_can_start_it(self):
+        response = self.client.post(
+            reverse('public_room_service', args=['hotelcuisine', '102', 'KITCH1']),
+            data=json.dumps({'items': [{'product_id': self.dish.id, 'quantity': 1}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        order = PosOrder.objects.get(service=PosOrder.Service.RESTAURANT)
+        self.assertEqual(order.status, PosOrder.Status.SENT)
+        tickets = self.kitchen().json()['tickets']
+        self.assertEqual([ticket['id'] for ticket in tickets], [order.id])
+
+        notification = Notification.objects.get(recipient__email='chef@cuisine.test', notification_type=Notification.NotificationType.RESERVATION)
+        self.assertFalse(notification.is_read)
+        self.assertEqual(self.kitchen('patch', order_id=order.id, status='preparing').status_code, 200)
+        order.refresh_from_db()
+        notification.refresh_from_db()
+        self.assertEqual(order.status, PosOrder.Status.PREPARING)
+        self.assertTrue(notification.is_read)
+
+    def test_kitchen_cannot_reopen_a_finished_order(self):
+        order = PosOrder.objects.create(
+            establishment=self.hotel, order_number='POS-T1', service=PosOrder.Service.RESTAURANT,
+            customer_type=PosOrder.CustomerType.EXTERNAL, payment_method=PosOrder.PaymentMethod.CASH,
+            status=PosOrder.Status.SERVED, total_amount=15,
+        )
+        self.assertEqual(self.kitchen('patch', order_id=order.id, status='preparing').status_code, 409)
+        order.refresh_from_db()
+        self.assertEqual(order.status, PosOrder.Status.SERVED)
+        self.assertIn(order.id, [ticket['id'] for ticket in self.kitchen().json()['history']])
+
+
+@skipUnless(settings.REALTIME_AVAILABLE, 'Channels/Daphne non installes : pip install -r requirements.txt')
+class GuestRealtimeWebSocketTests(TransactionTestCase):
+    """Page client « commande en chambre » : WebSocket authentifie par chambre + code d'acces."""
+
+    ORIGIN = b'http://localhost:3000'
+
+    def setUp(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({'name': 'Hotel Client', 'manager_name': 'Temps Reel', 'manager_email': 'tr@client.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        self.slug = response.json()['slug']
+        self.hotel = Establishment.objects.get(slug=self.slug)
+        category = RoomCategory.objects.create(establishment=self.hotel, name='Standard', nightly_rate=50)
+        guest = Guest.objects.create(establishment=self.hotel, full_name='Client Direct')
+        today = timezone.localdate()
+        self.reservations = {}
+        for number, code, status in [('102', 'GUEST1', Reservation.ReservationStatus.CHECKED_IN), ('103', 'GUEST2', Reservation.ReservationStatus.CHECKED_IN), ('104', 'GUEST3', Reservation.ReservationStatus.CHECKED_OUT)]:
+            room = Room.objects.create(establishment=self.hotel, category=category, number=number)
+            self.reservations[number] = Reservation.objects.create(
+                establishment=self.hotel, guest=guest, room=room, arrival_date=today, departure_date=today + timedelta(days=1),
+                nightly_rate=50, status=status, guest_access_code=code,
+            )
+
+    def communicator(self):
+        from channels.testing import WebsocketCommunicator
+
+        from hotel_pms.asgi import application
+
+        return WebsocketCommunicator(application, f'/ws/guest/{self.slug}/', headers=[(b'origin', self.ORIGIN)])
+
+    def run_async(self, scenario):
+        from asgiref.sync import async_to_sync
+
+        async_to_sync(scenario)()
+
+    def test_guest_receives_events_of_its_own_stay_only(self):
+        from channels.db import database_sync_to_async
+
+        def create_order(number, order_number):
+            reservation = self.reservations[number]
+            return PosOrder.objects.create(
+                establishment=self.hotel, order_number=order_number, service=PosOrder.Service.RESTAURANT,
+                customer_type=PosOrder.CustomerType.ROOM, payment_method=PosOrder.PaymentMethod.ROOM_CHARGE,
+                status=PosOrder.Status.SENT, reservation=reservation, room=reservation.room, total_amount=15,
+            )
+
+        async def scenario():
+            socket = self.communicator()
+            connected, _ = await socket.connect()
+            self.assertTrue(connected)
+            await socket.send_json_to({'type': 'auth', 'room': '102', 'code': 'guest1'})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'ready'})
+
+            order = await database_sync_to_async(create_order)('102', 'POS-G1')
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['orders']})
+
+            # La Cuisine passe la commande « Prete » : le client est prevenu tout de suite.
+            order.status = PosOrder.Status.READY
+            await database_sync_to_async(order.save)(update_fields=['status'])
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['orders']})
+
+            # La commande d'une autre chambre n'est jamais signalee a ce client.
+            await database_sync_to_async(create_order)('103', 'POS-G2')
+            self.assertTrue(await socket.receive_nothing(timeout=0.5))
+
+            # Le menu (produits) est commun a tous les clients de l'hotel.
+            await database_sync_to_async(StockProduct.objects.create)(establishment=self.hotel, name='Jus', zone=StockProduct.Zone.BAR, quantity=5)
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['menu']})
+            await socket.disconnect()
+
+        self.run_async(scenario)
+
+    def test_wrong_code_or_finished_stay_is_rejected(self):
+        async def scenario():
+            for room, code in [('102', 'FAUX00'), ('104', 'GUEST3'), ('103', 'GUEST1'), ('', '')]:
+                socket = self.communicator()
+                await socket.connect()
+                await socket.send_json_to({'type': 'auth', 'room': room, 'code': code})
+                message = await socket.receive_output(timeout=3)
+                self.assertEqual(message['type'], 'websocket.close', (room, code))
+                self.assertEqual(message.get('code'), 4401, (room, code))
+
+        self.run_async(scenario)

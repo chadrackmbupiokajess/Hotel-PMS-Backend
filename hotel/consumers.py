@@ -17,7 +17,7 @@ import json
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 
-from .realtime import hotel_group_name
+from .realtime import guest_group_name, hotel_group_name, hotel_guests_group_name
 
 AUTH_TIMEOUT_SECONDS = 10
 CLOSE_UNAUTHORIZED = 4401
@@ -95,4 +95,95 @@ class HotelConsumer(AsyncJsonWebsocketConsumer):
 
     async def hotel_event(self, event):
         # Appele par group_send({"type": "hotel.event", ...}) depuis hotel/realtime.py.
+        await self.send_json({'type': 'event', 'topics': event.get('topics', [])})
+
+
+class GuestRoomConsumer(AsyncJsonWebsocketConsumer):
+    """Temps reel de la page client « commande en chambre » : ws(s)://<serveur>/ws/guest/<slug>/
+
+    Le client n'a pas de compte : il s'authentifie comme sur la page (numero de chambre + code
+    d'acces remis au check-in), dans le premier message {"type": "auth", "room": "102", "code": "..."}
+    - jamais dans l'adresse. Seul un sejour EN COURS (check-in) de CET hotel est accepte. Le client
+    ne recoit que les sujets de SON sejour ("orders", "requests", "stay") et le menu de l'hotel
+    ("menu") : aucune donnee, la page relit ses informations avec l'API habituelle.
+    Une seule tentative par connexion : un code faux ferme la connexion (4401).
+    """
+
+    async def connect(self):
+        self.slug = self.scope['url_route']['kwargs']['slug']
+        self.group_names = []
+        await self.accept()
+        self.auth_timer = asyncio.ensure_future(self._close_if_not_authenticated())
+
+    async def _close_if_not_authenticated(self):
+        await asyncio.sleep(AUTH_TIMEOUT_SECONDS)
+        if not self.group_names:
+            await self.close(code=CLOSE_AUTH_TIMEOUT)
+
+    def _stop_auth_timer(self):
+        timer = getattr(self, 'auth_timer', None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+
+    async def disconnect(self, code):
+        self._stop_auth_timer()
+        for group_name in self.group_names:
+            await self.channel_layer.group_discard(group_name, self.channel_name)
+
+    async def receive(self, text_data=None, bytes_data=None, **kwargs):
+        if text_data is None:
+            return
+        await super().receive(text_data=text_data, **kwargs)
+
+    @classmethod
+    async def decode_json(cls, text_data):
+        try:
+            return json.loads(text_data)
+        except ValueError:
+            return None
+
+    async def receive_json(self, content, **kwargs):
+        kind = content.get('type') if isinstance(content, dict) else None
+        if kind == 'auth':
+            if self.group_names:
+                await self.send_json({'type': 'ready'})
+                return
+            ids = await self._authenticate(str(content.get('room') or ''), str(content.get('code') or ''))
+            self._stop_auth_timer()
+            if ids is None:
+                await self.close(code=CLOSE_UNAUTHORIZED)
+                return
+            establishment_id, reservation_id = ids
+            self.group_names = [guest_group_name(reservation_id), hotel_guests_group_name(establishment_id)]
+            for group_name in self.group_names:
+                await self.channel_layer.group_add(group_name, self.channel_name)
+            await self.send_json({'type': 'ready'})
+        elif kind == 'ping':
+            await self.send_json({'type': 'pong'})
+
+    @database_sync_to_async
+    def _authenticate(self, room_number, access_code):
+        room_number = room_number.strip()
+        access_code = access_code.strip().upper()
+        if not room_number or not access_code or len(room_number) > 20 or len(access_code) > 12:
+            return None
+        from .models import Establishment, Reservation
+
+        reservation = (
+            Reservation.objects.select_related('establishment')
+            .filter(
+                establishment__slug=self.slug,
+                room__number=room_number,
+                guest_access_code=access_code,
+                status=Reservation.ReservationStatus.CHECKED_IN,
+            )
+            .first()
+        )
+        if reservation is None:
+            return None
+        if reservation.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+            return None
+        return reservation.establishment_id, reservation.id
+
+    async def hotel_event(self, event):
         await self.send_json({'type': 'event', 'topics': event.get('topics', [])})

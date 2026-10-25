@@ -9,7 +9,7 @@ rafraichissement de secours du navigateur (AJAX lent) couvre ces cas.
 from django.apps import apps
 from django.db.models.signals import post_delete, post_save
 
-from .realtime import broadcast_hotel_event
+from .realtime import broadcast_guest_event, broadcast_hotel_event, broadcast_hotel_guests_event
 
 TOPICS = {
     'Establishment': 'settings',
@@ -53,6 +53,21 @@ TOPICS = {
     'ManagerApproval': 'approvals',
 }
 
+# Ce que voit le client depuis sa chambre (page « commande en chambre ») : sujet envoye aux
+# onglets de CE sejour uniquement (groupe guest-<reservation>).
+GUEST_TOPICS = {
+    'Reservation': 'stay',
+    'FolioCharge': 'stay',
+    'PosOrder': 'orders',
+    'PosOrderItem': 'orders',
+    'GuestRequest': 'requests',
+}
+
+# Le menu (produits disponibles) est commun a tous les clients connectes de l'hotel.
+GUEST_HOTEL_TOPICS = {
+    'StockProduct': 'menu',
+}
+
 # Modeles sans lien direct vers l'hotel : on remonte par leur parent.
 PARENT_FIELDS = ('reservation', 'order', 'product', 'purchase_order')
 
@@ -73,6 +88,20 @@ def establishment_id_for(instance):
     return None
 
 
+def reservation_id_for(instance):
+    if instance._meta.model_name == 'reservation':
+        return instance.pk
+    reservation_id = getattr(instance, 'reservation_id', None)
+    if reservation_id:
+        return reservation_id
+    if getattr(instance, 'order_id', None):
+        try:
+            return instance.order.reservation_id
+        except Exception:  # noqa: BLE001 - commande deja supprimee (suppression en cascade)
+            return None
+    return None
+
+
 def _on_change(sender, instance, **kwargs):
     if kwargs.get('raw'):  # chargement de fixtures (loaddata)
         return
@@ -84,6 +113,16 @@ def _on_change(sender, instance, **kwargs):
     except Exception:  # noqa: BLE001 - ne jamais casser un enregistrement pour le temps reel
         return
     broadcast_hotel_event(establishment_id, topic)
+
+    guest_topic = GUEST_TOPICS.get(sender.__name__)
+    if guest_topic:
+        try:
+            broadcast_guest_event(reservation_id_for(instance), guest_topic)
+        except Exception:  # noqa: BLE001
+            pass
+    guest_hotel_topic = GUEST_HOTEL_TOPICS.get(sender.__name__)
+    if guest_hotel_topic:
+        broadcast_hotel_guests_event(establishment_id, guest_hotel_topic)
 
 
 def connect_realtime_signals():

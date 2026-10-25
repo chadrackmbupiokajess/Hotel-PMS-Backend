@@ -65,6 +65,7 @@ from .models import (
     WaitingListEntry,
     GuestMessage,
 )
+from .realtime import broadcast_guest_event, broadcast_hotel_event
 
 
 ROLE_MODULES = {
@@ -215,6 +216,10 @@ def _mark_notifications_read_for(notifications, user):
             [NotificationRead(notification=notification, user=user) for notification in broadcast],
             ignore_conflicts=True,
         )
+    # .update()/bulk_create() ne declenchent pas de signal : les autres onglets de la personne
+    # mettent leur cloche a jour grace a cet evenement.
+    for establishment_id in {notification.establishment_id for notification in notifications}:
+        broadcast_hotel_event(establishment_id, 'notifications')
     return personal
 
 
@@ -1234,7 +1239,15 @@ def _ack_sent_orders_from_notifications(notifications):
         if notification.related_order_ids and notification.notification_type == Notification.NotificationType.RESERVATION:
             order_ids.update(notification.related_order_ids)
     if order_ids:
-        PosOrder.objects.filter(id__in=order_ids, status=PosOrder.Status.SENT).update(status=PosOrder.Status.RECEIVED)
+        acknowledged = PosOrder.objects.filter(id__in=order_ids, status=PosOrder.Status.SENT)
+        # .update() ne declenche aucun signal : on previent nous-memes le temps reel, sinon le
+        # client ne voyait « Recue » qu'au rafraichissement de secours (et les autres postes aussi).
+        targets = list(acknowledged.values_list('establishment_id', 'reservation_id'))
+        acknowledged.update(status=PosOrder.Status.RECEIVED)
+        for establishment_id in {establishment_id for establishment_id, _ in targets}:
+            broadcast_hotel_event(establishment_id, 'pos')
+        for reservation_id in {reservation_id for _, reservation_id in targets if reservation_id}:
+            broadcast_guest_event(reservation_id, 'orders')
 
 
 def _pos_order_item_payload(item):
@@ -4270,7 +4283,9 @@ def kitchen_ticket_collection(request):
         return JsonResponse({'error': 'Accès réservé à la Cuisine ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
-    active_statuses = [PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY]
+    # SENT inclus : une commande Restaurant passee depuis la chambre apparait en Cuisine des son
+    # envoi (avant, elle n'y arrivait qu'une fois la notification « Nouvelle commande » lue).
+    active_statuses = [PosOrder.Status.SENT, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY]
 
     if request.method == 'GET':
         orders = establishment.pos_orders.filter(
@@ -4282,7 +4297,8 @@ def kitchen_ticket_collection(request):
         ).select_related('room', 'reservation', 'table').prefetch_related('items', 'items__product').order_by('-created_at')
         history = establishment.pos_orders.filter(
             service=PosOrder.Service.RESTAURANT,
-            status=PosOrder.Status.SERVED,
+            # Servie en salle, ou remise en chambre (le client a confirme la reception).
+            status__in=[PosOrder.Status.SERVED, PosOrder.Status.GUEST_RECEIVED],
         ).select_related('room', 'table').prefetch_related('items', 'items__product').order_by('-created_at')[:15]
         return JsonResponse({
             'tickets': [_pos_order_payload(order) for order in orders],
@@ -4301,6 +4317,23 @@ def kitchen_ticket_collection(request):
     kitchen_allowed_status = {PosOrder.Status.PREPARING, PosOrder.Status.READY}
     if status not in kitchen_allowed_status:
         return JsonResponse({'error': "La Cuisine ne peut faire evoluer une commande que vers 'En préparation' ou 'Prête'."}, status=400)
+    if order.status not in active_statuses:
+        return JsonResponse({'error': 'Cette commande est déjà servie, annulée ou remboursée.'}, status=409)
+    if order.status == PosOrder.Status.SENT:
+        # La Cuisine prend la commande directement depuis sa file : sa notification « Nouvelle
+        # commande » n'a plus d'objet, elle est marquee lue pour ne pas rester dans la cloche.
+        own_notifications = [
+            notification
+            for notification in Notification.objects.filter(
+                establishment=establishment,
+                recipient=request.user,
+                is_read=False,
+                notification_type=Notification.NotificationType.RESERVATION,
+            )
+            if order.id in (notification.related_order_ids or [])
+        ]
+        if own_notifications:
+            _mark_notifications_read_for(own_notifications, request.user)
     order.status = status
     if not order.kitchen_printed_at:
         order.kitchen_printed_at = timezone.now()
