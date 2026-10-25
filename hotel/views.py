@@ -683,6 +683,7 @@ def _notification_payload(notification, broadcast_read_at=None):
         'message': notification.message,
         'is_read': is_read,
         'related_order_ids': notification.related_order_ids or [],
+        'action_link': notification.action_link,
         'created_at': notification.created_at.isoformat(),
         'read_at': read_at.isoformat() if read_at else None,
     }
@@ -1224,7 +1225,7 @@ def _write_audit(establishment, user, action, object_type, summary, object_id=''
     )
 
 
-def _notify(establishment, title, message, notification_type=Notification.NotificationType.SYSTEM, priority=Notification.Priority.NORMAL, recipient=None, related_order_ids=None):
+def _notify(establishment, title, message, notification_type=Notification.NotificationType.SYSTEM, priority=Notification.Priority.NORMAL, recipient=None, related_order_ids=None, action_link=''):
     return Notification.objects.create(
         establishment=establishment,
         recipient=recipient,
@@ -1233,6 +1234,7 @@ def _notify(establishment, title, message, notification_type=Notification.Notifi
         title=title[:140],
         message=message[:280],
         related_order_ids=related_order_ids or [],
+        action_link=action_link[:60],
     )
 
 
@@ -4450,10 +4452,11 @@ def kitchen_dish_collection(request):
                 _notify(
                     establishment,
                     title=f'Nouveau plat à tarifer : {name}',
-                    message=f'Proposé par {proposer} (Cuisine). Fixez le prix dans Cuisine > Plats pour qu\'il apparaisse au client.',
+                    message=f'Proposé par {proposer} (Cuisine). Fixez le prix pour qu\'il apparaisse au client.',
                     notification_type=Notification.NotificationType.STOCK,
                     priority=Notification.Priority.HIGH,
                     recipient=manager.user,
+                    action_link=f'kitchen_dish:{dish.id}',
                 )
         return listing(status=201, dish=_kitchen_dish_payload(dish))
 
@@ -4502,6 +4505,7 @@ def kitchen_dish_collection(request):
                 message=f'{unit_cost} {currency}. ' + ('Le plat est maintenant visible pour les clients.' if dish.is_available else 'Rendez-le disponible pour qu il apparaisse aux clients.'),
                 notification_type=Notification.NotificationType.STOCK,
                 recipient=dish.proposed_by,
+                action_link=f'kitchen_dish:{dish.id}',
             )
         return listing(dish=_kitchen_dish_payload(dish))
 

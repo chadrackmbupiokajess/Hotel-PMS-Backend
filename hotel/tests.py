@@ -2247,7 +2247,10 @@ class KitchenDishTests(KitchenQueueTests):
         self.assertTrue(dish.price_pending)
         self.assertTrue(dish.is_prepared_dish)
         self.assertEqual(dish.unit_cost, 0)  # la Cuisine ne fixe jamais le prix
-        self.assertTrue(Notification.objects.filter(recipient__email='max@cuisine.test', title__contains='Poulet mayo').exists())
+        notification = Notification.objects.get(recipient__email='max@cuisine.test', title__contains='Poulet mayo')
+        self.assertEqual(notification.action_link, f'kitchen_dish:{dish.id}')  # lien direct vers le prix
+        listing = self.client_class().get(reverse('notification_collection'), HTTP_X_STAFF_TOKEN=self.manager_token).json()
+        self.assertIn(f'kitchen_dish:{dish.id}', [item['action_link'] for item in listing['notifications']])
         self.assertNotIn('Poulet mayo', self.guest_menu())
 
         self.assertEqual(self.dishes(self.kitchen_token, 'patch', dish_id=dish.id, action='set_price', unit_cost='12').status_code, 403)

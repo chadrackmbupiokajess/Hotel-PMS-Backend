@@ -859,6 +859,9 @@ class Notification(models.Model):
     # d'afficher le detail de la commande depuis la notification cote frontend.
     # Vide pour toute notification qui ne concerne pas une commande.
     related_order_ids = models.JSONField(default=list, blank=True)
+    # Lien d'action ouvert depuis la notification (ex : "kitchen_dish:12" -> Cuisine > Plats,
+    # champ prix du plat 12). Vide pour une notification purement informative.
+    action_link = models.CharField(max_length=60, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     read_at = models.DateTimeField(null=True, blank=True)
 
