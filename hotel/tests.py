@@ -2142,7 +2142,7 @@ class MultiCurrencyBillingTests(TestCase):
         self.assertEqual(summary['payment_total'], 2.0)
 
 
-from .models import Notification  # noqa: E402
+from .models import Notification, StockMovement  # noqa: E402
 
 
 class KitchenQueueTests(TestCase):
@@ -2217,6 +2217,108 @@ class KitchenQueueTests(TestCase):
         order.refresh_from_db()
         self.assertEqual(order.status, PosOrder.Status.SERVED)
         self.assertIn(order.id, [ticket['id'] for ticket in self.kitchen().json()['history']])
+
+
+class KitchenDishTests(KitchenQueueTests):
+    """Carte du restaurant geree par la Cuisine : le prix d'une nouvelle recette est fixe par le Manager."""
+
+    def test_guest_order_reaches_kitchen_immediately_and_kitchen_can_start_it(self):
+        pass  # deja couvert par KitchenQueueTests
+
+    def test_kitchen_cannot_reopen_a_finished_order(self):
+        pass  # deja couvert par KitchenQueueTests
+
+    def dishes(self, token, method='get', **payload):
+        client = self.client_class()
+        if method == 'get':
+            return client.get(reverse('kitchen_dish_collection'), HTTP_X_STAFF_TOKEN=token)
+        return getattr(client, method)(
+            reverse('kitchen_dish_collection'), data=json.dumps(payload), content_type='application/json', HTTP_X_STAFF_TOKEN=token,
+        )
+
+    def guest_menu(self):
+        response = self.client_class().get(reverse('public_room_service', args=['hotelcuisine', '102', 'KITCH1']))
+        return {product['name'] for product in response.json()['products']}
+
+    def test_new_recipe_is_hidden_until_the_manager_sets_its_price(self):
+        response = self.dishes(self.kitchen_token, 'post', name='Poulet mayo', description='Poulet, mayonnaise maison', unit_cost='99')
+        self.assertEqual(response.status_code, 201, response.content)
+        dish = StockProduct.objects.get(name='Poulet mayo')
+        self.assertTrue(dish.price_pending)
+        self.assertTrue(dish.is_prepared_dish)
+        self.assertEqual(dish.unit_cost, 0)  # la Cuisine ne fixe jamais le prix
+        self.assertTrue(Notification.objects.filter(recipient__email='max@cuisine.test', title__contains='Poulet mayo').exists())
+        self.assertNotIn('Poulet mayo', self.guest_menu())
+
+        self.assertEqual(self.dishes(self.kitchen_token, 'patch', dish_id=dish.id, action='set_price', unit_cost='12').status_code, 403)
+        response = self.dishes(self.manager_token, 'patch', dish_id=dish.id, action='set_price', unit_cost='12', currency='USD')
+        self.assertEqual(response.status_code, 200, response.content)
+        dish.refresh_from_db()
+        self.assertFalse(dish.price_pending)
+        self.assertEqual(dish.unit_cost, Decimal('12'))
+        self.assertIn('Poulet mayo', self.guest_menu())
+        self.assertTrue(Notification.objects.filter(recipient__email='chef@cuisine.test', title__contains='Prix valid').exists())
+
+        # « Termine » : le plat disparait du menu client ; « Disponible » : il revient.
+        self.assertEqual(self.dishes(self.kitchen_token, 'patch', dish_id=dish.id, action='finished').status_code, 200)
+        self.assertNotIn('Poulet mayo', self.guest_menu())
+        self.assertEqual(self.dishes(self.kitchen_token, 'patch', dish_id=dish.id, action='available').status_code, 200)
+        self.assertIn('Poulet mayo', self.guest_menu())
+
+        # Un plat cuisine n'a pas de stock : il se commande sans quantite en stock et rien n'est decompte.
+        response = self.client.post(
+            reverse('public_room_service', args=['hotelcuisine', '102', 'KITCH1']),
+            data=json.dumps({'items': [{'product_id': dish.id, 'quantity': 3}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        dish.refresh_from_db()
+        self.assertEqual(dish.quantity, 0)
+        self.assertFalse(StockMovement.objects.filter(product=dish).exists())
+
+    def test_existing_dish_name_is_not_duplicated(self):
+        self.assertEqual(self.dishes(self.kitchen_token, 'post', name='poulet braise').status_code, 409)
+
+    def test_manager_can_reject_a_recipe(self):
+        self.dishes(self.kitchen_token, 'post', name='Soupe test')
+        dish = StockProduct.objects.get(name='Soupe test')
+        self.assertEqual(self.dishes(self.kitchen_token, 'patch', dish_id=dish.id, action='reject').status_code, 403)
+        self.assertEqual(self.dishes(self.manager_token, 'patch', dish_id=dish.id, action='reject').status_code, 200)
+        self.assertFalse(StockProduct.objects.filter(name='Soupe test').exists())
+
+    def test_kitchen_stock_consumption_and_restock_request(self):
+        rice = StockProduct.objects.create(
+            establishment=self.hotel, name='Riz', zone=StockProduct.Zone.KITCHEN, unit='kg', quantity=10, min_threshold=3, unit_cost=2,
+        )
+        client = self.client_class()
+        url = reverse('kitchen_stock_collection')
+        listing = client.get(url, HTTP_X_STAFF_TOKEN=self.kitchen_token).json()
+        self.assertIn('Riz', [item['name'] for item in listing['items']])
+        self.assertNotIn('Riz', self.guest_menu())  # un ingredient n'est jamais propose au client
+
+        response = client.post(url, data=json.dumps({'action': 'consume', 'product_id': rice.id, 'quantity': 4, 'note': 'Service midi'}), content_type='application/json', HTTP_X_STAFF_TOKEN=self.kitchen_token)
+        self.assertEqual(response.status_code, 201, response.content)
+        rice.refresh_from_db()
+        self.assertEqual(rice.quantity, Decimal('6'))
+        response = client.post(url, data=json.dumps({'action': 'consume', 'product_id': rice.id, 'quantity': 10}), content_type='application/json', HTTP_X_STAFF_TOKEN=self.kitchen_token)
+        self.assertEqual(response.status_code, 409)
+
+        response = client.post(url, data=json.dumps({'action': 'request', 'item_name': 'Riz 25 kg', 'quantity': 2, 'reason': 'Stock bas'}), content_type='application/json', HTTP_X_STAFF_TOKEN=self.kitchen_token)
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()['purchase_requests'][0]['item_name'], 'Riz 25 kg')
+
+    def test_ready_time_is_recorded_for_the_report(self):
+        order = PosOrder.objects.create(
+            establishment=self.hotel, order_number='POS-R1', service=PosOrder.Service.RESTAURANT,
+            customer_type=PosOrder.CustomerType.EXTERNAL, payment_method=PosOrder.PaymentMethod.CASH,
+            status=PosOrder.Status.PREPARING, total_amount=15,
+        )
+        self.assertEqual(self.kitchen('patch', order_id=order.id, status='ready').status_code, 200)
+        order.refresh_from_db()
+        self.assertIsNotNone(order.kitchen_ready_at)
+        self.assertEqual(self.kitchen('patch', order_id=order.id, status='preparing').status_code, 200)
+        order.refresh_from_db()
+        self.assertIsNone(order.kitchen_ready_at)
 
 
 @skipUnless(settings.REALTIME_AVAILABLE, 'Channels/Daphne non installes : pip install -r requirements.txt')

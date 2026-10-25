@@ -436,6 +436,8 @@ class StockProduct(models.Model):
         LAUNDRY = 'laundry', 'Blanchisserie'
         HOUSEKEEPING = 'housekeeping', 'Housekeeping'
         MAINTENANCE = 'maintenance', 'Maintenance'
+        # Ingredients de la cuisine (riz, huile, poulet cru...) : jamais affiches au client.
+        KITCHEN = 'kitchen', 'Cuisine (ingredients)'
 
     establishment = models.ForeignKey(
         Establishment,
@@ -452,6 +454,14 @@ class StockProduct(models.Model):
     is_available = models.BooleanField(default=True)
     variants = models.CharField(max_length=240, blank=True)
     supplements = models.CharField(max_length=240, blank=True)
+    # Plat cuisine (zone Restaurant) : pas de stock compte, c'est la Cuisine qui le dit
+    # « Disponible » ou « Termine » (is_available). Les quantites ne s'appliquent pas.
+    is_prepared_dish = models.BooleanField(default=False)
+    # Nouvelle recette proposee par la Cuisine : invisible au client et a la caisse tant que le
+    # Manager n'a pas fixe le prix (la Cuisine ne touche jamais aux prix).
+    price_pending = models.BooleanField(default=False)
+    description = models.CharField(max_length=240, blank=True)
+    proposed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='proposed_dishes')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -568,6 +578,8 @@ class PosOrder(models.Model):
     refunded_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     duplicate_prints = models.PositiveIntegerField(default=0)
     kitchen_printed_at = models.DateTimeField(null=True, blank=True)
+    # Heure a laquelle la Cuisine a marque la commande « Prete » (temps de preparation du rapport).
+    kitchen_ready_at = models.DateTimeField(null=True, blank=True)
     manager_approval = models.ForeignKey('ManagerApproval', on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders')
     reservation = models.ForeignKey(Reservation, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders')
     room = models.ForeignKey(Room, on_delete=models.SET_NULL, null=True, blank=True, related_name='pos_orders')

@@ -549,11 +549,29 @@ def _stock_product_payload(product):
         'min_threshold': float(product.min_threshold),
         'unit_cost': float(product.unit_cost),
         'currency': product.currency,
-        'is_critical': product.quantity <= product.min_threshold,
+        'is_critical': not product.is_prepared_dish and product.quantity <= product.min_threshold,
         'is_available': product.is_available,
         'variants': product.variants,
         'supplements': product.supplements,
+        'is_prepared_dish': product.is_prepared_dish,
+        'price_pending': product.price_pending,
+        'description': product.description,
+        # Ce que voit le client dans son menu en chambre (meme regle que public_room_service).
+        'visible_to_guests': _visible_to_guests(product),
     }
+
+
+def _tracks_stock(product):
+    """Un plat cuisine n'a pas de stock compte : ni verification de quantite, ni sortie de stock."""
+    return product is not None and not product.is_prepared_dish
+
+
+def _visible_to_guests(product):
+    if product.price_pending or not product.is_available:
+        return False
+    if product.zone not in {StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY}:
+        return False
+    return product.is_prepared_dish or product.quantity > 0
 
 
 def _stock_movement_payload(movement):
@@ -1314,6 +1332,7 @@ def _pos_order_payload(order):
         'refunded_amount': float(order.refunded_amount),
         'duplicate_prints': order.duplicate_prints,
         'kitchen_printed_at': order.kitchen_printed_at.isoformat() if order.kitchen_printed_at else None,
+        'kitchen_ready_at': order.kitchen_ready_at.isoformat() if order.kitchen_ready_at else None,
         'manager_approval_id': order.manager_approval_id,
         'reservation_id': order.reservation_id,
         'room': {
@@ -1563,7 +1582,7 @@ def _management_summary(establishment):
         },
         'stock': {
             'products': stock_products.count(),
-            'critical': stock_products.filter(quantity__lte=F('min_threshold')).count(),
+            'critical': stock_products.filter(quantity__lte=F('min_threshold'), is_prepared_dish=False).count(),
             'movements': StockMovement.objects.filter(product__establishment=establishment).count(),
         },
         'maintenance': {
@@ -3694,7 +3713,7 @@ def management_dashboard(request):
             'summary': _management_summary(establishment),
             'housekeeping_productivity': _housekeeping_productivity(establishment),
             'products': [_stock_product_payload(product) for product in products],
-            'critical_products': [_stock_product_payload(product) for product in products.filter(quantity__lte=F('min_threshold'))],
+            'critical_products': [_stock_product_payload(product) for product in products.filter(quantity__lte=F('min_threshold'), is_prepared_dish=False)],
             'movements': [_stock_movement_payload(movement) for movement in movements],
             'maintenance_tickets': [_maintenance_ticket_payload(ticket) for ticket in tickets],
             'housekeeping_logs': [_housekeeping_log_payload(log) for log in housekeeping_logs],
@@ -3858,7 +3877,8 @@ def pos_order_collection(request):
 
     establishment = current_staff.establishment
     pos_zones = [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
-    products = establishment.stock_products.filter(zone__in=pos_zones)
+    # Un plat propose par la Cuisine n'est vendable qu'une fois son prix fixe par le Manager.
+    products = establishment.stock_products.filter(zone__in=pos_zones, price_pending=False)
 
     if request.method == 'GET':
         orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')[:40]
@@ -3951,7 +3971,7 @@ def pos_order_collection(request):
             return JsonResponse({'error': 'Prix produit invalide.'}, status=400)
         if product and not product.is_available:
             return JsonResponse({'error': f'{product.name} est en rupture.'}, status=409)
-        if product and product.quantity < quantity:
+        if _tracks_stock(product) and product.quantity < quantity:
             return JsonResponse({'error': f'Stock insuffisant pour {product.name}.'}, status=409)
 
         supplement_amount = _money(item_data.get('supplement_amount') or 0)
@@ -4037,7 +4057,7 @@ def pos_order_collection(request):
         for parsed_item in parsed_items:
             PosOrderItem.objects.create(order=order, service=service, **parsed_item)
             product = parsed_item['product']
-            if product and status not in open_statuses:
+            if _tracks_stock(product) and status not in open_statuses:
                 product.quantity -= parsed_item['quantity']
                 if product.quantity <= 0:
                     product.is_available = False
@@ -4099,7 +4119,7 @@ def _apply_order_stock(order, user, direction):
     # direction = -1 : sortie de stock (vente) ; +1 : retour en stock (annulation).
     for item in order.items.select_related('product'):
         product = item.product
-        if not product:
+        if not _tracks_stock(product):
             continue
         if direction < 0:
             product.quantity -= item.quantity
@@ -4337,7 +4357,10 @@ def kitchen_ticket_collection(request):
     order.status = status
     if not order.kitchen_printed_at:
         order.kitchen_printed_at = timezone.now()
-    order.save(update_fields=['status', 'kitchen_printed_at'])
+    # Heure « Prete » (temps de preparation du rapport du jour) ; effacee si la commande est remise
+    # en preparation (erreur de manipulation).
+    order.kitchen_ready_at = timezone.now() if status == PosOrder.Status.READY else None
+    order.save(update_fields=['status', 'kitchen_printed_at', 'kitchen_ready_at'])
     # Commande chambre marquee prete par la Cuisine : la Gouvernante deja chargee de la
     # livrer (voir _notify_new_guest_order) doit en etre avertie exactement comme quand
     # c'est le Serveur/Barman qui marque prete depuis pos_order_detail - sinon une
@@ -4346,6 +4369,253 @@ def kitchen_ticket_collection(request):
     if status == PosOrder.Status.READY:
         _notify_order_ready_for_delivery(order)
     return JsonResponse({'order': _pos_order_payload(order)})
+
+
+def _kitchen_staff_or_error(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return None, JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if 'Cuisine' not in ROLE_MODULES.get(current_staff.role, []):
+        return None, JsonResponse({'error': 'Accès réservé à la Cuisine ou à la Direction.'}, status=403)
+    return current_staff, None
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST', 'PATCH'])
+def kitchen_dish_collection(request):
+    """Plats de la carte Restaurant, geres par la Cuisine :
+    - plat deja connu (ex : Poulet mayo) : la Cuisine le dit « Disponible » -> il apparait au client ;
+      « Termine » -> il disparait du menu client et de la caisse ;
+    - nouvelle recette : la Cuisine l'ajoute SANS prix (« prix en attente »), invisible au client ;
+      les Managers sont notifies, fixent le prix (ou refusent la recette) et le plat apparait.
+    La Cuisine ne modifie jamais un prix. Un plat cuisine n'a pas de stock compte (is_prepared_dish).
+    """
+    current_staff, error = _kitchen_staff_or_error(request)
+    if error:
+        return error
+    establishment = current_staff.establishment
+    is_manager = current_staff.role == StaffMember.Role.MANAGER
+    dishes = establishment.stock_products.filter(zone=StockProduct.Zone.RESTAURANT).select_related('proposed_by')
+
+    def listing(status=200, **extra):
+        payload = {'dishes': [_kitchen_dish_payload(dish) for dish in dishes.order_by('price_pending', 'name')]}
+        payload.update(extra)
+        return JsonResponse(payload, status=status)
+
+    if request.method == 'GET':
+        return listing()
+
+    data = _payload(request)
+    if request.method == 'POST':
+        name = (data.get('name') or '').strip()[:120]
+        description = (data.get('description') or '').strip()[:240]
+        variants = (data.get('variants') or '').strip()[:240]
+        if not name:
+            return JsonResponse({'error': 'Nom du plat obligatoire.'}, status=400)
+        existing = dishes.filter(name__iexact=name).first()
+        if existing:
+            return JsonResponse({'error': f'« {existing.name} » existe déjà : rendez-le simplement disponible.'}, status=409)
+        unit_cost = Decimal('0')
+        currency = establishment.default_currency
+        price_pending = True
+        if is_manager and data.get('unit_cost') not in (None, ''):
+            try:
+                unit_cost = _money(data.get('unit_cost'))
+            except (InvalidOperation, ValueError):
+                return JsonResponse({'error': 'Prix invalide.'}, status=400)
+            currency = (data.get('currency') or establishment.default_currency).strip().upper()
+            if unit_cost <= 0 or currency not in {establishment.default_currency.upper(), establishment.local_currency.upper()}:
+                return JsonResponse({'error': 'Prix ou devise invalide.'}, status=400)
+            price_pending = False
+        dish = StockProduct.objects.create(
+            establishment=establishment,
+            name=name,
+            zone=StockProduct.Zone.RESTAURANT,
+            unit='portion',
+            quantity=0,
+            unit_cost=unit_cost,
+            currency=currency,
+            is_available=True,
+            variants=variants,
+            description=description,
+            is_prepared_dish=True,
+            price_pending=price_pending,
+            proposed_by=request.user,
+        )
+        _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'StockProduct', f'Plat ajoute par la cuisine : {name}', dish.id, request=request)
+        if price_pending:
+            proposer = current_staff.user.get_full_name() or current_staff.user.email
+            managers = establishment.staff_members.select_related('user').filter(role=StaffMember.Role.MANAGER, is_active=True)
+            for manager in managers:
+                _notify(
+                    establishment,
+                    title=f'Nouveau plat à tarifer : {name}',
+                    message=f'Proposé par {proposer} (Cuisine). Fixez le prix dans Cuisine > Plats pour qu\'il apparaisse au client.',
+                    notification_type=Notification.NotificationType.STOCK,
+                    priority=Notification.Priority.HIGH,
+                    recipient=manager.user,
+                )
+        return listing(status=201, dish=_kitchen_dish_payload(dish))
+
+    try:
+        dish = dishes.get(id=data.get('dish_id'))
+    except (StockProduct.DoesNotExist, ValueError, TypeError):
+        return JsonResponse({'error': 'Plat introuvable.'}, status=404)
+    action = (data.get('action') or '').strip()
+
+    if action in {'available', 'finished'}:
+        dish.is_available = action == 'available'
+        dish.save(update_fields=['is_available'])
+        _write_audit(
+            establishment, request.user, AuditLog.Action.UPDATE, 'StockProduct',
+            f"Plat {'disponible' if dish.is_available else 'termine'} : {dish.name}", dish.id, request=request,
+        )
+        return listing(dish=_kitchen_dish_payload(dish))
+
+    if action == 'set_price':
+        if not is_manager:
+            return JsonResponse({'error': 'Le prix est fixé par le Manager / Directeur.'}, status=403)
+        try:
+            unit_cost = _money(data.get('unit_cost'))
+        except (InvalidOperation, ValueError):
+            return JsonResponse({'error': 'Prix invalide.'}, status=400)
+        currency = (data.get('currency') or dish.currency or establishment.default_currency).strip().upper()
+        if unit_cost <= 0:
+            return JsonResponse({'error': 'Le prix doit être supérieur à 0.'}, status=400)
+        if currency not in {establishment.default_currency.upper(), establishment.local_currency.upper()}:
+            return JsonResponse({'error': 'Devise invalide.'}, status=400)
+        was_pending = dish.price_pending
+        old_price = f'{dish.unit_cost} {dish.currency}'
+        dish.unit_cost = unit_cost
+        dish.currency = currency
+        dish.price_pending = False
+        dish.save(update_fields=['unit_cost', 'currency', 'price_pending'])
+        _write_audit(
+            establishment, request.user, AuditLog.Action.UPDATE, 'StockProduct',
+            f'Prix du plat {dish.name} : {unit_cost} {currency}', dish.id,
+            old_value={'price': old_price}, new_value={'price': f'{unit_cost} {currency}'}, request=request,
+        )
+        if was_pending and dish.proposed_by_id and dish.proposed_by_id != request.user.id:
+            _notify(
+                establishment,
+                title=f'Prix validé : {dish.name}',
+                message=f'{unit_cost} {currency}. ' + ('Le plat est maintenant visible pour les clients.' if dish.is_available else 'Rendez-le disponible pour qu il apparaisse aux clients.'),
+                notification_type=Notification.NotificationType.STOCK,
+                recipient=dish.proposed_by,
+            )
+        return listing(dish=_kitchen_dish_payload(dish))
+
+    if action == 'reject':
+        if not is_manager:
+            return JsonResponse({'error': 'Seul le Manager / Directeur peut refuser une recette.'}, status=403)
+        if not dish.price_pending:
+            return JsonResponse({'error': "Ce plat a déjà un prix : utilisez « Terminé » pour le retirer du menu."}, status=400)
+        if dish.pos_items.exists():
+            return JsonResponse({'error': 'Ce plat a déjà été commandé : il ne peut pas être supprimé.'}, status=409)
+        name, proposer = dish.name, dish.proposed_by
+        _write_audit(establishment, request.user, AuditLog.Action.CANCEL, 'StockProduct', f'Recette refusee : {name}', dish.id, request=request)
+        dish.delete()
+        if proposer and proposer.id != request.user.id:
+            reason = (data.get('reason') or '').strip()[:200]
+            _notify(
+                establishment,
+                title=f'Recette refusée : {name}',
+                message=reason or 'La Direction n a pas retenu ce plat pour la carte.',
+                notification_type=Notification.NotificationType.STOCK,
+                recipient=proposer,
+            )
+        return listing()
+
+    return JsonResponse({'error': 'Action inconnue.'}, status=400)
+
+
+def _kitchen_dish_payload(dish):
+    payload = _stock_product_payload(dish)
+    payload['proposed_by'] = (dish.proposed_by.get_full_name() or dish.proposed_by.email) if dish.proposed_by else ''
+    payload['created_at'] = dish.created_at.isoformat()
+    return payload
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def kitchen_stock_collection(request):
+    """Stock vu par la Cuisine : ingredients (zone Cuisine) et articles Restaurant comptes en stock.
+    La Cuisine declare ce qu'elle consomme (sortie de stock) et demande un reapprovisionnement
+    (demande d'achat envoyee a la Direction). Les entrees de stock restent au Manager / Comptable
+    (module Stocks, achats)."""
+    current_staff, error = _kitchen_staff_or_error(request)
+    if error:
+        return error
+    establishment = current_staff.establishment
+    items = establishment.stock_products.filter(
+        Q(zone=StockProduct.Zone.KITCHEN) | Q(zone=StockProduct.Zone.RESTAURANT, is_prepared_dish=False),
+    ).order_by('zone', 'name')
+
+    def listing(status=201 if request.method == 'POST' else 200):
+        movements = StockMovement.objects.filter(product__in=items).select_related('product').order_by('-created_at')[:30]
+        requests = establishment.purchase_requests.filter(service=PurchaseRequest.Service.RESTAURANT).select_related('requested_by', 'reviewed_by')[:20]
+        return JsonResponse({
+            'items': [_stock_product_payload(item) for item in items],
+            'movements': [_stock_movement_payload(movement) for movement in movements],
+            'purchase_requests': [_purchase_request_payload(item) for item in requests],
+        }, status=status)
+
+    if request.method == 'GET':
+        return listing()
+
+    data = _payload(request)
+    action = (data.get('action') or '').strip()
+    try:
+        quantity = _money(data.get('quantity'))
+    except (InvalidOperation, ValueError):
+        return JsonResponse({'error': 'Quantité invalide.'}, status=400)
+    if quantity <= 0:
+        return JsonResponse({'error': 'Quantité obligatoire.'}, status=400)
+
+    if action == 'consume':
+        try:
+            item = items.get(id=data.get('product_id'))
+        except (StockProduct.DoesNotExist, ValueError, TypeError):
+            return JsonResponse({'error': 'Article introuvable.'}, status=404)
+        if item.quantity < quantity:
+            return JsonResponse({'error': f'Stock insuffisant : il reste {item.quantity} {item.unit}.'}, status=409)
+        note = (data.get('note') or '').strip()[:150]
+        with transaction.atomic():
+            StockMovement.objects.create(
+                product=item,
+                movement_type=StockMovement.MovementType.OUT,
+                quantity=quantity,
+                note=f'Cuisine - {note}' if note else 'Cuisine - consommation',
+                created_by=request.user,
+            )
+            item.quantity -= quantity
+            update_fields = ['quantity']
+            if item.zone == StockProduct.Zone.RESTAURANT and item.quantity <= 0:
+                item.is_available = False
+                update_fields.append('is_available')
+            item.save(update_fields=update_fields)
+        return listing()
+
+    if action == 'request':
+        item_name = (data.get('item_name') or '').strip()[:160]
+        reason = (data.get('reason') or '').strip()[:240] or 'Reapprovisionnement cuisine'
+        if not item_name:
+            return JsonResponse({'error': 'Article obligatoire.'}, status=400)
+        purchase_request = PurchaseRequest.objects.create(
+            establishment=establishment,
+            service=PurchaseRequest.Service.RESTAURANT,
+            item_name=item_name,
+            quantity=quantity,
+            estimated_amount=0,
+            currency=establishment.default_currency,
+            reason=reason,
+            requested_by=request.user,
+        )
+        _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'PurchaseRequest', f'Demande achat cuisine : {item_name}', purchase_request.id, request=request)
+        _notify(establishment, 'Nouvelle demande d achat', f'Cuisine - {item_name} ({quantity})', Notification.NotificationType.STOCK, Notification.Priority.HIGH)
+        return listing()
+
+    return JsonResponse({'error': 'Action inconnue.'}, status=400)
 
 
 @csrf_exempt
@@ -4521,6 +4791,8 @@ def stock_movement_collection(request):
         return JsonResponse({'error': 'Type de mouvement invalide.'}, status=400)
     if quantity <= 0:
         return JsonResponse({'error': 'Quantité obligatoire.'}, status=400)
+    if product.is_prepared_dish:
+        return JsonResponse({'error': "Plat cuisiné : pas de stock à compter. Sa disponibilité se gère depuis l'écran Cuisine."}, status=400)
     if movement_type == StockMovement.MovementType.OUT and product.quantity < quantity:
         return JsonResponse({'error': 'Stock insuffisant.'}, status=409)
 
@@ -5242,7 +5514,14 @@ def public_room_service(request, slug, room_number, code):
         return _guest_access_error(establishment, room_number, access_code)
 
     service_zones = [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
-    products = establishment.stock_products.filter(zone__in=service_zones, is_available=True, quantity__gt=0)
+    # Menu client : produits disponibles en stock, plus les plats cuisines que la Cuisine a dits
+    # « Disponible » (pas de stock compte). Un plat dont le prix attend le Manager reste cache.
+    products = establishment.stock_products.filter(
+        Q(quantity__gt=0) | Q(is_prepared_dish=True),
+        zone__in=service_zones,
+        is_available=True,
+        price_pending=False,
+    )
 
     if request.method == 'GET':
         orders = reservation.pos_orders.filter(placed_by_guest=True).select_related('assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product').order_by('-created_at')[:20]
@@ -5301,7 +5580,7 @@ def public_room_service(request, slug, room_number, code):
         quantity = _money(item_data.get('quantity'))
         if quantity <= 0:
             return JsonResponse({'error': 'Quantité invalide.'}, status=400)
-        if product.quantity < quantity:
+        if _tracks_stock(product) and product.quantity < quantity:
             return JsonResponse({'error': f'{product.name} : stock insuffisant.'}, status=409)
         try:
             _convert_money(product.unit_cost, product.currency, order_currency, establishment)
@@ -5356,18 +5635,19 @@ def public_room_service(request, slug, room_number, code):
                     options=entry['options'],
                     line_total=line_total,
                 )
-                product.quantity -= entry['quantity']
-                if product.quantity <= 0:
-                    product.is_available = False
-                    product.save(update_fields=['quantity', 'is_available'])
-                else:
-                    product.save(update_fields=['quantity'])
-                StockMovement.objects.create(
-                    product=product,
-                    movement_type=StockMovement.MovementType.OUT,
-                    quantity=entry['quantity'],
-                    note=f'Commande chambre {reservation.room.number} - {order.order_number}',
-                )
+                if _tracks_stock(product):
+                    product.quantity -= entry['quantity']
+                    if product.quantity <= 0:
+                        product.is_available = False
+                        product.save(update_fields=['quantity', 'is_available'])
+                    else:
+                        product.save(update_fields=['quantity'])
+                    StockMovement.objects.create(
+                        product=product,
+                        movement_type=StockMovement.MovementType.OUT,
+                        quantity=entry['quantity'],
+                        note=f'Commande chambre {reservation.room.number} - {order.order_number}',
+                    )
             order.total_amount = _money(total)
             order.save(update_fields=['total_amount'])
             description = ', '.join(description_parts)
