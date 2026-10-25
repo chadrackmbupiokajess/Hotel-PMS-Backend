@@ -1,0 +1,6 @@
+# Backend Digit.Hotels (Django). Installation : pip install -r requirements.txt
+Django>=4.2,<6
+# Temps reel (WebSocket) : Channels + serveur ASGI Daphne + canal Redis (production).
+channels>=4.1,<5
+daphne>=4.1,<5
+channels-redis>=4.2,<5

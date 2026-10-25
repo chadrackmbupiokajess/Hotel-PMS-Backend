@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
+import importlib.util
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -30,6 +32,10 @@ ALLOWED_HOSTS = ['localhost', '127.0.0.1']
 
 # Application definition
 
+# Temps reel (WebSocket) actif seulement si Channels et Daphne sont installes
+# (pip install -r requirements.txt). Sans eux, l'application fonctionne comme avant (AJAX seul).
+REALTIME_AVAILABLE = all(importlib.util.find_spec(module) is not None for module in ('channels', 'daphne'))
+
 INSTALLED_APPS = [
     'hotel',
     'django.contrib.admin',
@@ -39,6 +45,9 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
 ]
+if REALTIME_AVAILABLE:
+    # 'daphne' doit rester EN PREMIER pour que « runserver » serve aussi les WebSocket.
+    INSTALLED_APPS = ['daphne', *INSTALLED_APPS, 'channels']
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
@@ -74,6 +83,28 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'hotel_pms.wsgi.application'
+ASGI_APPLICATION = 'hotel_pms.asgi.application'
+
+# Adresses du frontend autorisees (CORS des appels API + origine des connexions WebSocket).
+# En production, definir par exemple : FRONTEND_ORIGINS=https://app.mondomaine.com
+FRONTEND_ORIGINS = [
+    origin.strip().rstrip('/')
+    for origin in os.environ.get('FRONTEND_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',')
+    if origin.strip()
+]
+
+# Canal du temps reel. Production : Redis obligatoire (plusieurs processus Daphne) via
+# REDIS_URL=redis://127.0.0.1:6379/0. Sans REDIS_URL (developpement, un seul processus) : memoire.
+REDIS_URL = os.environ.get('REDIS_URL', '').strip()
+if REDIS_URL:
+    CHANNEL_LAYERS = {
+        'default': {
+            'BACKEND': 'channels_redis.core.RedisChannelLayer',
+            'CONFIG': {'hosts': [REDIS_URL]},
+        },
+    }
+else:
+    CHANNEL_LAYERS = {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}}
 
 
 # Database
@@ -83,6 +114,9 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        # Base de test dans un fichier (et non en memoire) : les tests du temps reel lisent la base
+        # depuis un autre fil d'execution (consommateur WebSocket).
+        'TEST': {'NAME': BASE_DIR / 'test_db.sqlite3'},
     }
 }
 

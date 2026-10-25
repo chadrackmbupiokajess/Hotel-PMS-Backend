@@ -268,6 +268,31 @@ def _money(value):
     return amount.quantize(Decimal('0.01'))
 
 
+class CurrencyConversionError(ValueError):
+    pass
+
+
+def _convert_money(amount, from_currency, to_currency, establishment):
+    """Convertit un montant entre la devise principale et la devise locale de l'hotel.
+
+    establishment.exchange_rate = nombre d'unites de devise locale pour 1 unite de devise principale
+    (ex : 2800 -> 2800 CDF = 1 USD). Resultat non arrondi : arrondir le montant final avec _money.
+    Leve CurrencyConversionError pour une devise que l'hotel ne connait pas (aucun taux)."""
+    value = Decimal(str(amount or 0))
+    source = (from_currency or '').strip().upper()
+    target = (to_currency or '').strip().upper()
+    if not source or not target or source == target:
+        return value
+    rate = Decimal(str(establishment.exchange_rate or 0))
+    default_currency = (establishment.default_currency or '').strip().upper()
+    local_currency = (establishment.local_currency or '').strip().upper()
+    if rate > 0 and source == local_currency and target == default_currency:
+        return value / rate
+    if rate > 0 and source == default_currency and target == local_currency:
+        return value * rate
+    raise CurrencyConversionError(f'Conversion {source} vers {target} impossible : aucun taux de change défini.')
+
+
 def _coordinate(value):
     try:
         amount = Decimal(str(value))
@@ -312,9 +337,19 @@ def _folio_summary(reservation):
     # diminue) ne sont qu'une trace d'audit : le champ `deposit` est deja diminue du meme montant.
     # Les soustraire une seconde fois gonflait artificiellement le solde du client.
     refunds = reservation.folio_charges.filter(service=FolioCharge.Service.REFUND).exclude(description='Correction de l acompte')
-    service_total = sum((charge.amount for charge in charges), Decimal('0'))
-    payment_total = sum((payment.amount for payment in payments), Decimal('0'))
-    refund_total = sum((refund.amount for refund in refunds), Decimal('0'))
+    # Chaque ligne est convertie dans la devise du sejour avant d'etre additionnee : une consommation
+    # en CDF (ex : 3500 CDF) ne doit jamais compter comme 3500 USD dans le solde du client.
+    establishment = reservation.establishment
+
+    def in_stay_currency(line):
+        try:
+            return _convert_money(line.amount, line.currency, reservation.currency, establishment)
+        except CurrencyConversionError:
+            return Decimal(str(line.amount))
+
+    service_total = _money(sum((in_stay_currency(charge) for charge in charges), Decimal('0')))
+    payment_total = _money(sum((in_stay_currency(payment) for payment in payments), Decimal('0')))
+    refund_total = _money(sum((in_stay_currency(refund) for refund in refunds), Decimal('0')))
     subtotal = accommodation + service_total
     tax_amount = subtotal * Decimal(str(reservation.establishment.tax_rate)) / Decimal('100')
     gross_total = subtotal + tax_amount
@@ -3882,7 +3917,6 @@ def pos_order_collection(request):
 
     parsed_items = []
     total = Decimal('0')
-    currency = establishment.default_currency
     for item_data in items_data:
         product = None
         product_name = (item_data.get('product_name') or '').strip()
@@ -3891,7 +3925,6 @@ def pos_order_collection(request):
             if product_id:
                 product = products.get(id=product_id, zone=service)
                 product_name = product.name
-                currency = product.currency
         except (StockProduct.DoesNotExist, ValueError, TypeError):
             return JsonResponse({'error': 'Produit invalide pour ce service POS.'}, status=400)
 
@@ -3912,7 +3945,6 @@ def pos_order_collection(request):
         if supplement_amount < 0:
             return JsonResponse({'error': 'Supplement invalide.'}, status=400)
         line_total = _money((quantity * unit_price) + supplement_amount)
-        total += line_total
         parsed_items.append({
             'product': product,
             'product_name': product_name,
@@ -3922,7 +3954,31 @@ def pos_order_collection(request):
             'options': (item_data.get('options') or '').strip(),
             'supplement_amount': supplement_amount,
             'line_total': line_total,
+            # Devise du prix saisi : celle du produit (ligne libre : devise du ticket).
+            '_currency': product.currency.upper() if product and product.currency else None,
         })
+
+    # Devise du ticket : celle du sejour pour un Room Charge (debite sur la note de la chambre),
+    # sinon celle des produits s'ils sont tous dans la meme devise (comportement inchange), sinon
+    # la devise principale de l'hotel. Les lignes dans une autre devise sont converties au taux de
+    # l'hotel : un ticket ne melange jamais des CDF et des USD dans un meme total.
+    product_currencies = {item['_currency'] for item in parsed_items if item['_currency']}
+    if reservation is not None:
+        currency = (reservation.currency or establishment.default_currency).upper()
+    elif len(product_currencies) == 1:
+        currency = next(iter(product_currencies))
+    else:
+        currency = establishment.default_currency.upper()
+    for parsed_item in parsed_items:
+        source_currency = parsed_item.pop('_currency') or currency
+        if source_currency != currency:
+            try:
+                parsed_item['line_total'] = _money(_convert_money(parsed_item['line_total'], source_currency, currency, establishment))
+                parsed_item['unit_price'] = _money(_convert_money(parsed_item['unit_price'], source_currency, currency, establishment))
+                parsed_item['supplement_amount'] = _money(_convert_money(parsed_item['supplement_amount'], source_currency, currency, establishment))
+            except CurrencyConversionError:
+                return JsonResponse({'error': f"{parsed_item['product_name']} : devise du prix non prise en charge."}, status=409)
+        total += parsed_item['line_total']
 
     total = max(total - discount_amount + tip_amount, Decimal('0'))
     if total <= 0:
@@ -5157,9 +5213,17 @@ def public_room_service(request, slug, room_number, code):
 
     if request.method == 'GET':
         orders = reservation.pos_orders.filter(placed_by_guest=True).select_related('assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product').order_by('-created_at')[:20]
-        guest_orders_total = reservation.pos_orders.filter(placed_by_guest=True).exclude(
+        # Total converti dans la devise du sejour, commande par commande (une ancienne commande
+        # enregistree dans une autre devise ne doit pas etre additionnee telle quelle).
+        guest_orders_total = Decimal('0')
+        guest_orders_by_currency = reservation.pos_orders.filter(placed_by_guest=True).exclude(
             status__in=[PosOrder.Status.VOID, PosOrder.Status.REFUNDED],
-        ).aggregate(total=Sum(POS_NET_AMOUNT))['total'] or Decimal('0')
+        ).order_by().values('currency').annotate(total=Sum(POS_NET_AMOUNT))
+        for row in guest_orders_by_currency:
+            try:
+                guest_orders_total += _convert_money(row['total'] or 0, row['currency'], reservation.currency, establishment)
+            except CurrencyConversionError:
+                guest_orders_total += Decimal(str(row['total'] or 0))
         folio = _folio_summary(reservation)
         stay = {
             'arrival_date': reservation.arrival_date.isoformat(),
@@ -5192,6 +5256,9 @@ def public_room_service(request, slug, room_number, code):
     if len(items_data) > 40:
         return JsonResponse({'error': 'Trop de lignes dans la commande.'}, status=400)
 
+    # La commande est facturee sur la note de la chambre : elle est enregistree dans la devise du
+    # sejour, chaque prix etant converti depuis la devise du produit (ex : 3500 CDF -> 1,25 USD).
+    order_currency = (reservation.currency or establishment.default_currency).upper()
     by_zone = {}
     for item_data in items_data:
         try:
@@ -5203,6 +5270,10 @@ def public_room_service(request, slug, room_number, code):
             return JsonResponse({'error': 'Quantité invalide.'}, status=400)
         if product.quantity < quantity:
             return JsonResponse({'error': f'{product.name} : stock insuffisant.'}, status=409)
+        try:
+            _convert_money(product.unit_cost, product.currency, order_currency, establishment)
+        except CurrencyConversionError:
+            return JsonResponse({'error': f'{product.name} : devise du prix non prise en charge.'}, status=409)
         by_zone.setdefault(product.zone, []).append({
             'product': product,
             'quantity': quantity,
@@ -5231,14 +5302,15 @@ def public_room_service(request, slug, room_number, code):
                 room=reservation.room,
                 assigned_housekeeper=delivery_housekeeper,
                 total_amount=0,
-                currency=establishment.default_currency,
+                currency=order_currency,
                 note=note[:240],
                 placed_by_guest=True,
             )
             description_parts = []
             for entry in zone_items:
                 product = entry['product']
-                line_total = _money(entry['quantity'] * product.unit_cost)
+                unit_price = _money(_convert_money(product.unit_cost, product.currency, order_currency, establishment))
+                line_total = _money(_convert_money(entry['quantity'] * product.unit_cost, product.currency, order_currency, establishment))
                 total += line_total
                 description_parts.append(f"{product.name} x{entry['quantity']}")
                 PosOrderItem.objects.create(
@@ -5247,7 +5319,7 @@ def public_room_service(request, slug, room_number, code):
                     product_name=product.name,
                     service=zone,
                     quantity=entry['quantity'],
-                    unit_price=product.unit_cost,
+                    unit_price=unit_price,
                     options=entry['options'],
                     line_total=line_total,
                 )

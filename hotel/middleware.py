@@ -1,5 +1,10 @@
+from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.http import HttpResponse
+
+# Meme liste que l'origine autorisee des WebSocket (settings.FRONTEND_ORIGINS) : par defaut
+# http://localhost:3000 et http://127.0.0.1:3000, comme avant.
+DEFAULT_FRONTEND_ORIGINS = ('http://localhost:3000', 'http://127.0.0.1:3000')
 
 
 class LocalCorsMiddleware:
@@ -13,7 +18,7 @@ class LocalCorsMiddleware:
             response = self.get_response(request)
 
         origin = request.headers.get('Origin', '')
-        if origin in {'http://localhost:3000', 'http://127.0.0.1:3000'}:
+        if origin in set(getattr(settings, 'FRONTEND_ORIGINS', DEFAULT_FRONTEND_ORIGINS)):
             response['Access-Control-Allow-Origin'] = origin
             response['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, DELETE, OPTIONS'
             # X-Staff-Token ajoute ici (voir StaffTokenAuthMiddleware plus bas) : sans cette entree, le

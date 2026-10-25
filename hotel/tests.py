@@ -1876,3 +1876,267 @@ class CommonLoginPageTests(TestCase):
         self.assertEqual(unknown_user.status_code, 401)
         self.assertEqual(wrong_password.json()['error'], "Nom d'utilisateur ou mot de passe incorrect.")
         self.assertEqual(unknown_user.json()['error'], wrong_password.json()['error'])
+
+
+# ---------------------------------------------------------------------------
+# Temps reel (WebSocket) : hotel/consumers.py, hotel/realtime.py, hotel/signals.py
+# ---------------------------------------------------------------------------
+# TransactionTestCase (et non TestCase) : la diffusion part apres la validation de la transaction
+# (transaction.on_commit), et le consommateur WebSocket lit la base depuis un autre fil d'execution.
+from django.test import TransactionTestCase  # noqa: E402
+
+
+from django.conf import settings  # noqa: E402
+from unittest import skipUnless  # noqa: E402
+
+
+@skipUnless(settings.REALTIME_AVAILABLE, 'Channels/Daphne non installes : pip install -r requirements.txt')
+class RealtimeWebSocketTests(TransactionTestCase):
+    ORIGIN = b'http://localhost:3000'
+
+    def register(self, name, email):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({'name': name, 'manager_name': 'Temps Reel', 'manager_email': email, 'password': 'password123'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201)
+        self.client.logout()
+        return response.json()
+
+    def setUp(self):
+        hotel_a = self.register('Hotel Direct', 'a@direct.test')
+        hotel_b = self.register('Hotel Voisin', 'b@voisin.test')
+        self.slug_a, self.token_a = hotel_a['slug'], hotel_a['token']
+        self.slug_b, self.token_b = hotel_b['slug'], hotel_b['token']
+        self.hotel_a = Establishment.objects.get(slug=self.slug_a)
+        self.hotel_b = Establishment.objects.get(slug=self.slug_b)
+
+    def communicator(self, slug, origin=ORIGIN):
+        from channels.testing import WebsocketCommunicator
+
+        from hotel_pms.asgi import application
+
+        headers = [(b'origin', origin)] if origin else []
+        return WebsocketCommunicator(application, f'/ws/hotel/{slug}/', headers=headers)
+
+    def run_async(self, scenario):
+        from asgiref.sync import async_to_sync
+
+        async_to_sync(scenario)()
+
+    def test_valid_token_receives_events_of_its_hotel_only(self):
+        from channels.db import database_sync_to_async
+
+        async def scenario():
+            socket = self.communicator(self.slug_a)
+            connected, _ = await socket.connect()
+            self.assertTrue(connected)
+            await socket.send_json_to({'type': 'auth', 'token': self.token_a})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'ready'})
+
+            # Un ticket de maintenance cree dans l'hotel A declenche un evenement « maintenance ».
+            await database_sync_to_async(MaintenanceTicket.objects.create)(establishment=self.hotel_a, title='Fuite douche 101')
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['maintenance']})
+
+            # Une modification dans l'hotel B n'est jamais envoyee aux onglets de l'hotel A.
+            await database_sync_to_async(MaintenanceTicket.objects.create)(establishment=self.hotel_b, title='Clim 202')
+            self.assertTrue(await socket.receive_nothing(timeout=0.5))
+
+            await socket.send_json_to({'type': 'ping'})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'pong'})
+            await socket.disconnect()
+
+        self.run_async(scenario)
+
+    def test_child_models_reach_their_hotel(self):
+        from channels.db import database_sync_to_async
+
+        def create_room_and_category():
+            category = RoomCategory.objects.create(establishment=self.hotel_a, name='Standard', nightly_rate=50)
+            Room.objects.create(establishment=self.hotel_a, category=category, number='101')
+
+        async def scenario():
+            socket = self.communicator(self.slug_a)
+            await socket.connect()
+            await socket.send_json_to({'type': 'auth', 'token': self.token_a})
+            await socket.receive_json_from(timeout=3)
+            await database_sync_to_async(create_room_and_category)()
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['rooms']})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['rooms']})
+            await socket.disconnect()
+
+        self.run_async(scenario)
+
+    def test_invalid_or_foreign_token_is_rejected(self):
+        async def scenario():
+            for token in ['jeton-inconnu', self.token_b, '']:
+                socket = self.communicator(self.slug_a)
+                await socket.connect()
+                await socket.send_json_to({'type': 'auth', 'token': token})
+                message = await socket.receive_output(timeout=3)
+                self.assertEqual(message['type'], 'websocket.close', token)
+                self.assertEqual(message.get('code'), 4401, token)
+
+        self.run_async(scenario)
+
+    def test_suspended_hotel_is_rejected(self):
+        Establishment.objects.filter(id=self.hotel_a.id).update(subscription_status=Establishment.SubscriptionStatus.SUSPENDED)
+
+        async def scenario():
+            socket = self.communicator(self.slug_a)
+            await socket.connect()
+            await socket.send_json_to({'type': 'auth', 'token': self.token_a})
+            message = await socket.receive_output(timeout=3)
+            self.assertEqual(message.get('code'), 4401)
+
+        self.run_async(scenario)
+
+    def test_unknown_origin_is_refused(self):
+        async def scenario():
+            socket = self.communicator(self.slug_a, origin=b'https://site-pirate.test')
+            connected, _ = await socket.connect()
+            self.assertFalse(connected)
+
+        self.run_async(scenario)
+
+    def test_garbage_message_does_not_break_the_connection(self):
+        async def scenario():
+            socket = self.communicator(self.slug_a)
+            await socket.connect()
+            await socket.send_to(text_data='pas du json')
+            await socket.send_json_to({'type': 'auth', 'token': self.token_a})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'ready'})
+            await socket.disconnect()
+
+        self.run_async(scenario)
+
+    def test_broadcast_never_breaks_a_request_when_the_channel_fails(self):
+        from unittest import mock
+
+        from . import realtime
+
+        with mock.patch('channels.layers.get_channel_layer', side_effect=RuntimeError('Redis arrete')):
+            with self.assertLogs(realtime.logger, level='WARNING'):
+                MaintenanceTicket.objects.create(establishment=self.hotel_a, title='Panne electrique')
+        self.assertEqual(MaintenanceTicket.objects.filter(title='Panne electrique').count(), 1)
+
+
+from datetime import timedelta  # noqa: E402
+from decimal import Decimal  # noqa: E402
+
+from django.utils import timezone  # noqa: E402
+
+from .models import Guest, Reservation  # noqa: E402
+from .views import _folio_summary  # noqa: E402
+
+
+class MultiCurrencyBillingTests(TestCase):
+    """Un produit en CDF ne doit jamais etre compte comme des USD (taux : 1 USD = 2800 CDF)."""
+
+    def setUp(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({
+                'name': 'Hotel Devises',
+                'manager_name': 'Eva Manager',
+                'manager_email': 'eva@devises.test',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        self.manager_token = response.json()['token']
+        self.hotel = Establishment.objects.get(slug='hoteldevises')
+        self.hotel.default_currency = 'USD'
+        self.hotel.local_currency = 'CDF'
+        self.hotel.exchange_rate = Decimal('2800')
+        self.hotel.save(update_fields=['default_currency', 'local_currency', 'exchange_rate'])
+        category = RoomCategory.objects.create(establishment=self.hotel, name='Standard', nightly_rate=50, currency='USD')
+        room = Room.objects.create(establishment=self.hotel, category=category, number='102')
+        guest = Guest.objects.create(establishment=self.hotel, full_name='Client Devise')
+        today = timezone.localdate()
+        self.reservation = Reservation.objects.create(
+            establishment=self.hotel,
+            guest=guest,
+            room=room,
+            arrival_date=today,
+            departure_date=today + timedelta(days=1),
+            nightly_rate=50,
+            currency='USD',
+            status=Reservation.ReservationStatus.CHECKED_IN,
+            guest_access_code='C8AS3T',
+        )
+        self.coca = StockProduct.objects.create(
+            establishment=self.hotel, name='Coca', zone=StockProduct.Zone.BAR,
+            quantity=20, unit_cost=Decimal('3500'), currency='CDF',
+        )
+        self.beer = StockProduct.objects.create(
+            establishment=self.hotel, name='Biere', zone=StockProduct.Zone.BAR,
+            quantity=20, unit_cost=Decimal('2'), currency='USD',
+        )
+
+    def pos_ticket(self, items, **extra):
+        payload = {'service': 'bar', 'status': 'paid', 'items': items}
+        payload.update(extra)
+        return self.client.post(
+            reverse('pos_order_collection'),
+            data=json.dumps(payload),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+
+    def test_room_service_converts_cdf_product_to_stay_currency(self):
+        url = reverse('public_room_service', args=['hoteldevises', '102', 'C8AS3T'])
+        response = self.client.post(
+            url,
+            data=json.dumps({'items': [{'product_id': self.coca.id, 'quantity': 1}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        order = PosOrder.objects.get(reservation=self.reservation)
+        self.assertEqual(order.currency, 'USD')
+        self.assertEqual(order.total_amount, Decimal('1.25'))
+        self.assertEqual(order.items.get().unit_price, Decimal('1.25'))
+        charge = FolioCharge.objects.get(reservation=self.reservation, service=FolioCharge.Service.BAR)
+        self.assertEqual((charge.amount, charge.currency), (Decimal('1.25'), 'USD'))
+        stay = self.client.get(url).json()['stay']
+        self.assertEqual(stay['guest_orders_total'], 1.25)
+
+    def test_staff_room_charge_is_billed_in_stay_currency(self):
+        response = self.pos_ticket(
+            [{'product_id': self.coca.id, 'product_name': 'Coca', 'quantity': 2, 'unit_price': 3500}],
+            customer_type='room', payment_method='room_charge', reservation_id=self.reservation.id,
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        order = response.json()['order']
+        self.assertEqual((order['total_amount'], order['currency']), (2.5, 'USD'))
+        charge = FolioCharge.objects.get(reservation=self.reservation, service=FolioCharge.Service.BAR)
+        self.assertEqual((charge.amount, charge.currency), (Decimal('2.50'), 'USD'))
+
+    def test_cash_ticket_in_single_currency_keeps_that_currency(self):
+        response = self.pos_ticket([{'product_id': self.coca.id, 'product_name': 'Coca', 'quantity': 1, 'unit_price': 3500}])
+        self.assertEqual(response.status_code, 201, response.content)
+        order = response.json()['order']
+        self.assertEqual((order['total_amount'], order['currency']), (3500.0, 'CDF'))
+
+    def test_mixed_currency_ticket_is_converted_to_default_currency(self):
+        response = self.pos_ticket([
+            {'product_id': self.coca.id, 'product_name': 'Coca', 'quantity': 1, 'unit_price': 3500},
+            {'product_id': self.beer.id, 'product_name': 'Biere', 'quantity': 1, 'unit_price': 2},
+        ])
+        self.assertEqual(response.status_code, 201, response.content)
+        order = response.json()['order']
+        self.assertEqual((order['total_amount'], order['currency']), (3.25, 'USD'))
+
+    def test_folio_summary_converts_charges_recorded_in_local_currency(self):
+        FolioCharge.objects.create(
+            reservation=self.reservation, service=FolioCharge.Service.BAR,
+            description='Ancienne consommation', amount=Decimal('2800'), currency='CDF',
+        )
+        FolioCharge.objects.create(
+            reservation=self.reservation, service=FolioCharge.Service.PAYMENT,
+            description='Paiement en francs', amount=Decimal('5600'), currency='CDF',
+        )
+        summary = _folio_summary(self.reservation)
+        self.assertEqual(summary['service_total'], 1.0)
+        self.assertEqual(summary['payment_total'], 2.0)
