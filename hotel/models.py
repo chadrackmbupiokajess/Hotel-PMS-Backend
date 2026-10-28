@@ -56,6 +56,10 @@ class Establishment(models.Model):
     # modifiables par le Manager dans Parametres. Cles : title, tagline, address, phone, email,
     # website, legal_ids, footer. Une cle vide reprend l'identite de l'hotel (nom, adresse...).
     receipt_header = models.JSONField(default=dict, blank=True)
+    # Contenu du site public (textes FR/EN, images, sections visibles, couleurs...), gere par le
+    # Manager dans Parametres > Site public. Seules les valeurs modifiees sont stockees : le reste
+    # reprend le contenu par defaut defini cote serveur (hotel/public_site.py).
+    public_site = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -71,6 +75,9 @@ class RoomCategory(models.Model):
     name = models.CharField(max_length=80)
     nightly_rate = models.DecimalField(max_digits=10, decimal_places=2)
     currency = models.CharField(max_length=3, default='USD')
+    # Fiche publique de la categorie (description, surface, capacite, literie, equipements, photos,
+    # ordre d'affichage, masquee ou non) editee par le Manager dans Parametres > Site public.
+    public_profile = models.JSONField(default=dict, blank=True)
 
     class Meta:
         unique_together = ('establishment', 'name')
@@ -1372,3 +1379,28 @@ class PlatformSettings(models.Model):
     def load(cls):
         settings, _ = cls.objects.get_or_create(pk=1)
         return settings
+
+
+class SiteImage(models.Model):
+    """Image du site public (photo de chambre, galerie, couverture, logo...) envoyee par le Manager.
+
+    Le fichier est conserve dans la base de donnees elle-meme : aucune configuration de stockage
+    (MEDIA_ROOT, serveur de fichiers) n'est necessaire, les images suivent les sauvegardes de la base
+    et restent disponibles apres un redeploiement. Servie par /api/public/hotels/<slug>/images/<id>/.
+    """
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='site_images')
+    data = models.BinaryField()
+    content_type = models.CharField(max_length=40)
+    file_name = models.CharField(max_length=160, blank=True)
+    size = models.PositiveIntegerField(default=0)
+    width = models.PositiveIntegerField(null=True, blank=True)
+    height = models.PositiveIntegerField(null=True, blank=True)
+    uploaded_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - Image {self.id}'

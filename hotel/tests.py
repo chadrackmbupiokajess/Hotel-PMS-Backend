@@ -2663,3 +2663,151 @@ class GuestRealtimeWebSocketTests(TransactionTestCase):
                 self.assertEqual(message.get('code'), 4401, (room, code))
 
         self.run_async(scenario)
+
+
+class PublicSiteContentTests(TestCase):
+    """Site public dynamique : contenu, fiches des categories et images geres par le Manager."""
+
+    # Plus petit PNG valide (1 x 1 pixel).
+    PNG = (
+        b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89'
+        b'\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82'
+    )
+
+    def setUp(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({
+                'name': 'Hotel Vitrine',
+                'manager_name': 'Vera Manager',
+                'manager_email': 'vera@vitrine.test',
+                'password': 'password123',
+            }),
+            content_type='application/json',
+        )
+        self.manager_token = response.json()['token']
+        self.hotel = Establishment.objects.get(slug='hotelvitrine')
+        self.hotel.is_public = True
+        self.hotel.save(update_fields=['is_public'])
+        self.standard = RoomCategory.objects.create(establishment=self.hotel, name='Standard', nightly_rate=50, currency='USD')
+        self.suite = RoomCategory.objects.create(establishment=self.hotel, name='Suite VIP', nightly_rate=120, currency='USD')
+        Room.objects.create(establishment=self.hotel, category=self.standard, number='101')
+        Room.objects.create(establishment=self.hotel, category=self.suite, number='201')
+        self.client.logout()
+
+    def manager(self, method, url, **kwargs):
+        return getattr(self.client, method)(url, HTTP_X_STAFF_TOKEN=self.manager_token, **kwargs)
+
+    def upload(self, content=None, name='hall.png'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        return self.manager(
+            'post',
+            reverse('management_site_images'),
+            data={'file': SimpleUploadedFile(name, content or self.PNG, content_type='image/png'), 'width': '1', 'height': '1'},
+        )
+
+    def test_public_page_serves_default_content_from_server(self):
+        payload = self.client.get(reverse('public_establishment_site', args=['hotelvitrine'])).json()
+        site = payload['site']
+        self.assertEqual(site['rooms']['title']['fr'], 'Choisissez votre chambre')
+        self.assertTrue(site['rooms']['title']['en'])
+        self.assertTrue(site['hero']['image'].startswith('https://'))
+        self.assertEqual(len(site['order']), 10)
+        self.assertEqual([item['name'] for item in payload['categories']], ['Standard', 'Suite VIP'])
+        suite = payload['categories'][1]['public']
+        self.assertEqual(suite['badge']['fr'], 'VIP')
+        self.assertEqual(suite['surface'], '')
+        self.assertTrue(suite['photos'])
+
+    def test_only_manager_can_edit_site(self):
+        self.assertEqual(self.client.get(reverse('management_public_site')).status_code, 401)
+        self.assertEqual(self.client.patch(reverse('management_public_site'), data='{}', content_type='application/json').status_code, 401)
+        self.assertEqual(self.client.post(reverse('management_site_images')).status_code, 401)
+
+    def test_manager_edits_texts_sections_and_category_profiles(self):
+        editor = self.manager('get', reverse('management_public_site')).json()
+        site = editor['site']
+        site['hero']['title'] = {'fr': 'Bienvenue au Lac', 'en': 'Welcome to the Lake'}
+        site['theme']['accent'] = '#aa3344'
+        site['theme']['primary'] = 'rouge'
+        site['reviews']['enabled'] = True
+        site['reviews']['items'] = [{'name': 'Marie K.', 'origin': 'Kinshasa', 'rating': 9, 'text': {'fr': 'Très bon séjour', 'en': ''}}]
+        site['faq']['items'] = site['faq']['items'][:1]
+        site['order'] = ['rooms', 'about', 'inconnu']
+        site['footer']['socials']['facebook'] = 'facebook.com/hotelvitrine'
+        site['footer']['socials']['x'] = 'javascript:alert(1)'
+        suite_profile = next(item for item in editor['categories'] if item['id'] == self.suite.id)['profile']
+        suite_profile['surface'] = '38 m²'
+        suite_profile['position'] = 0
+        standard_profile = next(item for item in editor['categories'] if item['id'] == self.standard.id)['profile']
+        standard_profile['hidden'] = True
+        saved = self.manager(
+            'patch',
+            reverse('management_public_site'),
+            data=json.dumps({'site': site, 'categories': {str(self.suite.id): suite_profile, str(self.standard.id): standard_profile}}),
+            content_type='application/json',
+        )
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.hotel.refresh_from_db()
+        # Seules les modifications sont stockees.
+        self.assertNotIn('services', self.hotel.public_site)
+        self.assertEqual(self.hotel.public_site['hero'], {'title': {'fr': 'Bienvenue au Lac', 'en': 'Welcome to the Lake'}})
+
+        public = self.client.get(reverse('public_establishment_site', args=['hotelvitrine'])).json()
+        self.assertEqual(public['site']['hero']['title']['en'], 'Welcome to the Lake')
+        self.assertEqual(public['site']['theme']['accent'], '#AA3344')
+        self.assertEqual(public['site']['theme']['primary'], '#0F2A22')
+        self.assertEqual(public['site']['reviews']['items'][0]['rating'], 5)
+        self.assertEqual(len(public['site']['faq']['items']), 1)
+        self.assertEqual(public['site']['order'][:2], ['rooms', 'about'])
+        self.assertEqual(len(public['site']['order']), 10)
+        self.assertEqual(public['site']['footer']['socials']['facebook'], 'https://facebook.com/hotelvitrine')
+        self.assertEqual(public['site']['footer']['socials']['x'], '')
+        # Categorie masquee : absente du site ; fiche modifiee visible.
+        self.assertEqual([item['name'] for item in public['categories']], ['Suite VIP'])
+        self.assertEqual(public['categories'][0]['public']['surface'], '38 m²')
+
+    def test_images_are_stored_on_server_and_used_in_content(self):
+        refused = self.upload(b'<script>alert(1)</script>', name='x.png')
+        self.assertEqual(refused.status_code, 400)
+        uploaded = self.upload()
+        self.assertEqual(uploaded.status_code, 201, uploaded.content)
+        image = uploaded.json()['image']
+        self.assertEqual(image['content_type'], 'image/png')
+
+        served = self.client.get(image['url'])
+        self.assertEqual(served.status_code, 200)
+        self.assertEqual(served['Content-Type'], 'image/png')
+        self.assertEqual(b''.join(served.streaming_content) if served.streaming else served.content, self.PNG)
+        self.assertEqual(self.client.get(image['url'], HTTP_IF_NONE_MATCH=served['ETag']).status_code, 304)
+        # Une image d'un autre hotel n'est pas servie sous ce nom.
+        self.assertEqual(self.client.get(reverse('public_site_image', args=['autrehotel', image['id']])).status_code, 404)
+
+        editor = self.manager('get', reverse('management_public_site')).json()
+        site = editor['site']
+        site['hero']['image'] = image['ref']
+        site['logo'] = 'img:999999'
+        suite_profile = next(item for item in editor['categories'] if item['id'] == self.suite.id)['profile']
+        suite_profile['photos'] = [image['ref'], 'https://exemple.test/suite.jpg']
+        self.manager(
+            'patch',
+            reverse('management_public_site'),
+            data=json.dumps({'site': site, 'categories': {str(self.suite.id): suite_profile}}),
+            content_type='application/json',
+        )
+        public = self.client.get(reverse('public_establishment_site', args=['hotelvitrine'])).json()
+        self.assertEqual(public['site']['hero']['image'], image['url'])
+        self.assertEqual(public['site']['logo'], '')
+        suite = next(item for item in public['categories'] if item['id'] == self.suite.id)
+        self.assertEqual(suite['public']['photos'], [image['url'], 'https://exemple.test/suite.jpg'])
+        listed = self.manager('get', reverse('management_site_images')).json()['images']
+        self.assertTrue(listed[0]['used'])
+
+        # Image supprimee : elle disparait de la page sans la casser.
+        deleted = self.manager('delete', reverse('management_site_image_detail', args=[image['id']]))
+        self.assertEqual(deleted.status_code, 200)
+        public = self.client.get(reverse('public_establishment_site', args=['hotelvitrine'])).json()
+        self.assertEqual(public['site']['hero']['image'], '')
+        suite = next(item for item in public['categories'] if item['id'] == self.suite.id)
+        self.assertEqual(suite['public']['photos'], ['https://exemple.test/suite.jpg'])

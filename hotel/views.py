@@ -12,7 +12,7 @@ from django.contrib.auth.models import User
 from django.core import signing
 from django.db import transaction
 from django.db.models import Count, DecimalField, ExpressionWrapper, F, Max, Prefetch, Q, Sum
-from django.http import JsonResponse
+from django.http import HttpResponse, HttpResponseNotModified, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
 from django.utils import timezone
@@ -65,7 +65,9 @@ from .models import (
     Supplier,
     WaitingListEntry,
     GuestMessage,
+    SiteImage,
 )
+from . import public_site
 from .realtime import broadcast_guest_event, broadcast_hotel_event
 
 
@@ -5795,7 +5797,24 @@ def public_establishment_site(request, slug):
         }, status=201)
 
     stats = _room_stats(establishment)
-    categories = establishment.room_categories.all()
+    resolve = _site_image_resolver(establishment)
+    categories = []
+    for category in establishment.room_categories.all():
+        profile = public_site.merged_category_profile(category.name, category.public_profile)
+        if profile['hidden']:
+            continue
+        categories.append(
+            {
+                'id': category.id,
+                'name': category.name,
+                'nightly_rate': float(category.nightly_rate),
+                'currency': category.currency,
+                'rooms': category.rooms.count(),
+                'available_rooms': category.rooms.filter(status=Room.RoomStatus.AVAILABLE).count(),
+                'public': public_site.resolve_images(profile, resolve),
+            }
+        )
+    categories.sort(key=lambda item: item['public']['position'])
     return JsonResponse(
         {
             'name': establishment.name,
@@ -5807,19 +5826,225 @@ def public_establishment_site(request, slug):
             'phone': establishment.phone,
             'email': establishment.email,
             'room_stats': stats,
-            'categories': [
-                {
-                    'id': category.id,
-                    'name': category.name,
-                    'nightly_rate': float(category.nightly_rate),
-                    'currency': category.currency,
-                    'rooms': category.rooms.count(),
-                    'available_rooms': category.rooms.filter(status=Room.RoomStatus.AVAILABLE).count(),
-                }
-                for category in categories
-            ],
+            'categories': categories,
+            # Tout le contenu de la page (textes FR/EN, images, sections, couleurs), gere par le Manager.
+            'site': public_site.resolve_images(public_site.merged_site(establishment.public_site), resolve),
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Site public : contenu et images geres par le Manager (Parametres > Site public)
+# ---------------------------------------------------------------------------
+
+SITE_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+SITE_IMAGE_MAX_COUNT = 300
+SITE_IMAGE_SIGNATURES = (
+    (b'\xff\xd8\xff', 'image/jpeg'),
+    (b'\x89PNG\r\n\x1a\n', 'image/png'),
+    (b'GIF87a', 'image/gif'),
+    (b'GIF89a', 'image/gif'),
+)
+
+
+def _site_image_type(data):
+    for signature, content_type in SITE_IMAGE_SIGNATURES:
+        if data.startswith(signature):
+            return content_type
+    if len(data) > 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def _site_image_url(establishment, image_id):
+    return f'/api/public/hotels/{establishment.slug}/images/{image_id}/'
+
+
+def _site_image_resolver(establishment):
+    """Fonction ref -> adresse : img:<id> (image de cet hotel) ou lien https, sinon ''."""
+    image_ids = set(establishment.site_images.values_list('id', flat=True))
+
+    def resolve(ref):
+        if not isinstance(ref, str) or not ref:
+            return ''
+        if ref.startswith('img:'):
+            try:
+                image_id = int(ref[4:])
+            except ValueError:
+                return ''
+            return _site_image_url(establishment, image_id) if image_id in image_ids else ''
+        return ref if re.match(r'^https?://', ref, re.IGNORECASE) else ''
+
+    return resolve
+
+
+def _site_image_payload(image, establishment, used_ids=None):
+    return {
+        'id': image.id,
+        'ref': f'img:{image.id}',
+        'url': _site_image_url(establishment, image.id),
+        'file_name': image.file_name,
+        'content_type': image.content_type,
+        'size': image.size,
+        'width': image.width,
+        'height': image.height,
+        'used': image.id in used_ids if used_ids is not None else None,
+        'created_at': image.created_at.isoformat() if image.created_at else None,
+    }
+
+
+def _site_manager(request):
+    """(staff, None) pour le Manager connecte, sinon (None, reponse d'erreur)."""
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return None, JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if current_staff.role != StaffMember.Role.MANAGER:
+        return None, JsonResponse({'error': 'Accès réservé au Manager / Directeur.'}, status=403)
+    return current_staff, None
+
+
+def _site_editor_payload(establishment):
+    stored_site = public_site.merged_site(establishment.public_site)
+    used_ids = public_site.image_ids_in(stored_site)
+    categories = []
+    for category in establishment.room_categories.all():
+        profile = public_site.merged_category_profile(category.name, category.public_profile)
+        used_ids |= public_site.image_ids_in(profile)
+        categories.append(
+            {
+                'id': category.id,
+                'name': category.name,
+                'nightly_rate': float(category.nightly_rate),
+                'currency': category.currency,
+                'rooms': category.rooms.count(),
+                'profile': profile,
+                'defaults': public_site.default_category_profile(category.name),
+            }
+        )
+    # Le contenu des images (colonne data) n'est jamais charge pour la liste.
+    images = establishment.site_images.defer('data')
+    return {
+        'site': stored_site,
+        'defaults': public_site.default_site(),
+        'categories': categories,
+        'images': [_site_image_payload(image, establishment, used_ids) for image in images],
+        'hotel': {
+            'name': establishment.name,
+            'slug': establishment.slug,
+            'city': establishment.city,
+            'address': establishment.address,
+            'phone': establishment.phone,
+            'email': establishment.email,
+            'is_public': establishment.is_public,
+        },
+        'options': {
+            'sections': list(public_site.SECTION_KEYS),
+            'icons': list(public_site.ICONS),
+            'socials': list(public_site.SOCIAL_KEYS),
+            'max_image_bytes': SITE_IMAGE_MAX_BYTES,
+        },
+    }
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'PATCH'])
+def management_public_site(request):
+    current_staff, error = _site_manager(request)
+    if error:
+        return error
+    establishment = current_staff.establishment
+    if request.method == 'PATCH':
+        try:
+            data = _payload(request)
+        except (ValueError, UnicodeDecodeError):
+            return JsonResponse({'error': 'Contenu invalide.'}, status=400)
+        if not isinstance(data, dict):
+            return JsonResponse({'error': 'Contenu invalide.'}, status=400)
+        image_ids = set(establishment.site_images.values_list('id', flat=True))
+        with transaction.atomic():
+            if 'site' in data:
+                cleaned = public_site.clean_site(data.get('site'), image_ids)
+                establishment.public_site = public_site.stored_diff(cleaned, public_site.DEFAULT_SITE)
+                establishment.save(update_fields=['public_site'])
+            profiles = data.get('categories')
+            if isinstance(profiles, dict):
+                for category in establishment.room_categories.all():
+                    incoming = profiles.get(str(category.id))
+                    if incoming is None:
+                        continue
+                    default = public_site.default_category_profile(category.name)
+                    cleaned = public_site.clean_category_profile(incoming, default, image_ids)
+                    category.public_profile = public_site.stored_diff(cleaned, default)
+                    category.save(update_fields=['public_profile'])
+        _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'PublicSite', 'Site public modifié', establishment.id, request=request)
+    return JsonResponse(_site_editor_payload(establishment))
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def management_site_images(request):
+    current_staff, error = _site_manager(request)
+    if error:
+        return error
+    establishment = current_staff.establishment
+    if request.method == 'POST':
+        upload = request.FILES.get('file')
+        if upload is None:
+            return JsonResponse({'error': 'Aucune image reçue.'}, status=400)
+        if upload.size > SITE_IMAGE_MAX_BYTES:
+            return JsonResponse({'error': 'Image trop lourde (8 Mo maximum).'}, status=400)
+        if establishment.site_images.count() >= SITE_IMAGE_MAX_COUNT:
+            return JsonResponse({'error': f'Médiathèque pleine ({SITE_IMAGE_MAX_COUNT} images). Supprimez des images inutilisées.'}, status=400)
+        data = upload.read()
+        content_type = _site_image_type(data)
+        if content_type is None:
+            return JsonResponse({'error': 'Format non pris en charge : envoyez une image JPEG, PNG, WebP ou GIF.'}, status=400)
+
+        def dimension(name):
+            try:
+                value = int(request.POST.get(name) or 0)
+            except ValueError:
+                return None
+            return value if 0 < value <= 20000 else None
+
+        image = SiteImage.objects.create(
+            establishment=establishment,
+            data=data,
+            content_type=content_type,
+            file_name=(upload.name or '')[:160],
+            size=len(data),
+            width=dimension('width'),
+            height=dimension('height'),
+            uploaded_by=request.user,
+        )
+        return JsonResponse({'image': _site_image_payload(image, establishment, set())}, status=201)
+    payload = _site_editor_payload(establishment)
+    return JsonResponse({'images': payload['images']})
+
+
+@csrf_exempt
+@require_http_methods(['DELETE'])
+def management_site_image_detail(request, image_id):
+    current_staff, error = _site_manager(request)
+    if error:
+        return error
+    image = get_object_or_404(SiteImage, id=image_id, establishment=current_staff.establishment)
+    image.delete()
+    return JsonResponse({'deleted': image_id})
+
+
+@require_http_methods(['GET', 'HEAD'])
+def public_site_image(request, slug, image_id):
+    image = get_object_or_404(SiteImage, id=image_id, establishment__slug=slug)
+    etag = f'"site-image-{image.id}-{image.size}"'
+    if request.headers.get('If-None-Match') == etag:
+        return HttpResponseNotModified()
+    response = HttpResponse(bytes(image.data), content_type=image.content_type)
+    # Une image n'est jamais modifiee (on en envoie une nouvelle) : cache long cote navigateur.
+    response['Cache-Control'] = 'public, max-age=31536000, immutable'
+    response['ETag'] = etag
+    response['X-Content-Type-Options'] = 'nosniff'
+    return response
 
 
 def _guest_access_error(establishment, room_number, access_code):
