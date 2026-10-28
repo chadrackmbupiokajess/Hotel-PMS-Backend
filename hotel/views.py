@@ -898,6 +898,36 @@ def _auto_assign_checkout_cleaning(establishment, room, actor_user):
     return assignment
 
 
+ORDER_PREP_PLACE = {
+    PosOrder.Service.RESTAURANT: 'en cuisine',
+    PosOrder.Service.BAR: 'au bar',
+    PosOrder.Service.LAUNDRY: 'à la blanchisserie',
+}
+
+
+def _order_items_text(order, limit=4):
+    """Articles d'une commande pour une notification : « Coca ×2, Poulet mayo ×1 (+2) »."""
+    items = list(order.items.all())
+    parts = []
+    for item in items[:limit]:
+        quantity = item.quantity
+        quantity_text = str(int(quantity)) if quantity == int(quantity) else str(quantity).rstrip('0').rstrip('.')
+        parts.append(f'{item.product_name} ×{quantity_text}')
+    if len(items) > limit:
+        parts.append(f'+{len(items) - limit}')
+    return ', '.join(parts) or 'commande vide'
+
+
+def _orders_summary(orders):
+    """« POS-12 Bar : Coca ×2 · POS-13 Restaurant : Poulet ×1 » (+ note du client)."""
+    lines = [f'{order.order_number} {order.get_service_display()} : {_order_items_text(order)}' for order in orders]
+    notes = [order.note for order in orders if order.note]
+    text = ' · '.join(lines)
+    if notes:
+        text += f' · Note : {notes[0]}'
+    return text
+
+
 def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
     """Une commande passee depuis la chambre (Restaurant/Bar/Blanchisserie) doit
     prevenir les postes concernes en parallele, chacun individuellement plutot qu'en
@@ -932,8 +962,8 @@ def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
         for server in servers:
             _notify(
                 establishment,
-                title=f'Nouvelle commande - Chambre {room_number}',
-                message=f'A preparer : {other_description}'[:280],
+                title=f'Nouvelle commande · Chambre {room_number}',
+                message=f'À préparer : {_orders_summary(other_orders)}'[:280],
                 notification_type=Notification.NotificationType.RESERVATION,
                 priority=Notification.Priority.HIGH,
                 recipient=server.user,
@@ -947,8 +977,8 @@ def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
         for staff in kitchen_staff:
             _notify(
                 establishment,
-                title=f'Nouvelle commande - Chambre {room_number}',
-                message=f'A preparer : {restaurant_description}'[:280],
+                title=f'Nouvelle commande · Chambre {room_number}',
+                message=f'À préparer en cuisine : {_orders_summary(restaurant_orders)}'[:280],
                 notification_type=Notification.NotificationType.RESERVATION,
                 priority=Notification.Priority.HIGH,
                 recipient=staff.user,
@@ -969,8 +999,8 @@ def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
         apportez = 'apportez-les' if len(orders) > 1 else 'apportez-la'
         _notify(
             establishment,
-            title=f'Commande à livrer - Chambre {room_number}',
-            message=f'Des que {who}, {apportez} en chambre {room_number} : {description}'[:280],
+            title=f'Commande à livrer · Chambre {room_number}',
+            message=f'Dès que {who}, {apportez} en chambre {room_number}. {_orders_summary(orders)}'[:280],
             notification_type=Notification.NotificationType.HOUSEKEEPING,
             priority=Notification.Priority.NORMAL,
             recipient=housekeeper.user,
@@ -986,31 +1016,55 @@ def _notify_new_guest_order(establishment, reservation, orders, housekeeper):
     for manager in managers:
         _notify(
             establishment,
-            title=f'Commande en ligne - Chambre {room_number}',
-            message=description[:280],
+            title=f'Commande en ligne · Chambre {room_number}',
+            message=_orders_summary(orders)[:280],
             notification_type=Notification.NotificationType.RESERVATION,
             priority=Notification.Priority.NORMAL,
             recipient=manager.user,
         )
 
 
-def _notify_order_ready_for_delivery(order):
-    """Quand le Serveur/Barman marque une commande chambre 'prete', la Gouvernante
-    deja chargee de la livrer (voir _notify_new_guest_order) en est avertie
-    individuellement pour aller la chercher. Le client, lui, le voit automatiquement
-    via le sondage de sa page (diff de statut cote frontend) - aucun push necessaire.
+def _notify_order_ready_for_delivery(order, ready_by=None):
+    """Commande marquee « Prete » (par le Serveur/Barman ou la Cuisine) :
+    - commande chambre : la Gouvernante deja chargee de la livrer (voir _notify_new_guest_order)
+      est avertie pour aller la chercher et l'apporter ;
+    - commande de salle (table) : le Serveur de la table (a defaut, les Serveurs actifs) est
+      averti qu'elle est prete a servir - sauf celui qui vient lui-meme de la marquer prete.
+    Le client, lui, le voit en temps reel sur sa page.
     """
-    if not order.room_id or not order.assigned_housekeeper_id:
+    where = ORDER_PREP_PLACE.get(order.service, '')
+    items = _order_items_text(order)
+    if order.room_id and order.assigned_housekeeper_id:
+        _notify(
+            order.establishment,
+            title=f'Commande prête · Chambre {order.room.number}',
+            message=f'{order.order_number} {order.get_service_display()} : {items}. Prête {where}, à apporter en chambre {order.room.number}.'[:280],
+            notification_type=Notification.NotificationType.HOUSEKEEPING,
+            priority=Notification.Priority.HIGH,
+            recipient=order.assigned_housekeeper.user,
+            related_order_ids=[order.id],
+        )
         return
-    _notify(
-        order.establishment,
-        title=f'Commande prête - Chambre {order.room.number}',
-        message=f'{order.order_number} ({order.get_service_display()}) est prête : à apporter en chambre {order.room.number}.',
-        notification_type=Notification.NotificationType.HOUSEKEEPING,
-        priority=Notification.Priority.HIGH,
-        recipient=order.assigned_housekeeper.user,
-        related_order_ids=[order.id],
-    )
+    if order.table_id:
+        if order.assigned_server_id:
+            recipients = [order.assigned_server.user]
+        else:
+            recipients = [
+                staff.user
+                for staff in order.establishment.staff_members.select_related('user').filter(role=StaffMember.Role.SERVER, is_active=True)
+            ]
+        for user in recipients:
+            if ready_by is not None and user.id == getattr(ready_by, 'id', None):
+                continue
+            _notify(
+                order.establishment,
+                title=f'Prête à servir · Table {order.table.name}',
+                message=f'{order.order_number} {order.get_service_display()} : {items}. Prête {where}.'[:280],
+                notification_type=Notification.NotificationType.SYSTEM,
+                priority=Notification.Priority.HIGH,
+                recipient=user,
+                related_order_ids=[order.id],
+            )
 
 
 def _checklist_payload(checklist):
@@ -3754,17 +3808,24 @@ def manager_period_finance(request):
         # Ventes par service (comptabilite d'engagement) : tout ce qui a ete vendu sur la periode,
         # paye sur le moment OU transfere sur la note chambre (room-service compris).
         totals['sales_by_service'] = {key: float(_money(sales_by_service[key])) for key in pos_service_keys}
-        # Hebergement vendu : sejours commences (check-in) ou termines dont l'arrivee tombe dans la
-        # periode (meme regle que le CA hebergement de la Direction), en devise principale.
+        # Hebergement vendu : les nuitees des sejours commences (check-in) ou termines qui tombent
+        # DANS la periode (au prorata) - un client arrive avant la periode et toujours en chambre
+        # compte pour ses nuits de la periode (avant : seulement si son arrivee y tombait, d'ou
+        # un Hebergement a 0 sur « Jour » pour un client deja installe). Devise principale.
         accommodation_sales = Decimal('0')
+        range_end = date_to + timedelta(days=1)
         stays = establishment.reservations.filter(
-            arrival_date__gte=date_from,
-            arrival_date__lte=date_to,
+            arrival_date__lt=range_end,
+            departure_date__gt=date_from,
             status__in=[Reservation.ReservationStatus.CHECKED_IN, Reservation.ReservationStatus.CHECKED_OUT],
         )
         for stay in stays:
-            amount = (_reservation_rate(stay) * _reservation_nights(stay)) - stay.discount
-            accommodation_sales += _to_default(max(amount, Decimal('0')), stay.currency)
+            nights = _reservation_nights(stay)
+            nights_in_range = (min(stay.departure_date, range_end) - max(stay.arrival_date, date_from)).days
+            if nights_in_range <= 0:
+                continue
+            amount = max((_reservation_rate(stay) * nights) - stay.discount, Decimal('0'))
+            accommodation_sales += _to_default(amount * Decimal(min(nights_in_range, nights)) / Decimal(nights), stay.currency)
         totals['sales_by_service']['accommodation'] = float(_money(accommodation_sales))
         totals['room_charged_by_service'] = {key: float(_money(room_charged_by_service[key])) for key in pos_service_keys}
         return totals
@@ -4451,7 +4512,7 @@ def pos_order_detail(request, order_id):
         # chargee de la livrer (assignee des la creation, voir _notify_new_guest_order)
         # en est avertie individuellement pour aller la chercher et l'apporter.
         if status == PosOrder.Status.READY:
-            _notify_order_ready_for_delivery(order)
+            _notify_order_ready_for_delivery(order, request.user)
         return JsonResponse({'order': _pos_order_payload(order)})
 
     if action == 'transfer_table':
@@ -4620,7 +4681,7 @@ def kitchen_ticket_collection(request):
     # commande Restaurant restait prete sans jamais prevenir personne pour aller la
     # chercher.
     if status == PosOrder.Status.READY:
-        _notify_order_ready_for_delivery(order)
+        _notify_order_ready_for_delivery(order, request.user)
     return JsonResponse({'order': _pos_order_payload(order)})
 
 
