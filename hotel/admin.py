@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Establishment, Guest, Reservation, Room, RoomCategory, StaffMember, SubscriptionPayment, SubscriptionPlan
+from .models import Establishment, Guest, PlatformSettings, Reservation, Room, RoomCategory, StaffMember, SubscriptionPayment, SubscriptionPlan
 
 
 @admin.register(Establishment)
@@ -44,3 +44,8 @@ class SubscriptionPaymentAdmin(admin.ModelAdmin):
     list_display = ('receipt_number', 'establishment', 'amount', 'currency', 'method', 'paid_at', 'period_start', 'period_end')
     list_filter = ('method', 'currency')
     search_fields = ('receipt_number', 'establishment__name', 'reference')
+
+
+@admin.register(PlatformSettings)
+class PlatformSettingsAdmin(admin.ModelAdmin):
+    list_display = ('company_name', 'phone', 'email', 'updated_at')

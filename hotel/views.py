@@ -59,6 +59,7 @@ from .models import (
     StaffSessionToken,
     StockMovement,
     SubscriptionPayment,
+    PlatformSettings,
     SubscriptionPlan,
     StockProduct,
     Supplier,
@@ -1136,7 +1137,53 @@ def _approval_payload(approval):
         'reviewed_note': approval.reviewed_note,
         'requested_at': approval.requested_at.isoformat(),
         'reviewed_at': approval.reviewed_at.isoformat() if approval.reviewed_at else None,
+        'applied_at': approval.applied_at.isoformat() if approval.applied_at else None,
+        'applied_summary': approval.applied_summary,
     }
+
+
+def _apply_manager_approval(approval, user, request=None):
+    """Effet d'une demande validee par le Manager, applique tout de suite. Renvoie le resume affiche."""
+    reservation = approval.reservation
+    if reservation is None:
+        return "Aucune réservation liée : rien n'a été modifié automatiquement."
+    establishment = reservation.establishment
+    try:
+        amount = _money(_convert_money(approval.amount, approval.currency, reservation.currency, establishment))
+    except CurrencyConversionError:
+        amount = _money(approval.amount)
+    guest = reservation.guest.full_name
+    kind = approval.approval_type
+    if kind == ManagerApproval.ApprovalType.DISCOUNT:
+        if amount <= 0:
+            return 'Montant nul : aucune remise appliquée.'
+        reservation.discount = _money(reservation.discount + amount)
+        reservation.save(update_fields=['discount'])
+        _write_audit(establishment, user, AuditLog.Action.UPDATE, 'Reservation', f'Remise validee: {amount} {reservation.currency}', reservation.id, new_value={'discount': str(reservation.discount)}, request=request)
+        return f'Remise de {amount} {reservation.currency} déduite de la note de {guest}.'
+    if kind == ManagerApproval.ApprovalType.REFUND:
+        if amount <= 0:
+            return 'Montant nul : aucun remboursement inscrit.'
+        FolioCharge.objects.create(
+            reservation=reservation,
+            service=FolioCharge.Service.REFUND,
+            description=f'Remboursement validé (demande n° {approval.id})',
+            amount=amount,
+            currency=reservation.currency,
+            created_by=user,
+        )
+        _write_audit(establishment, user, AuditLog.Action.PAYMENT, 'FolioCharge', f'Remboursement valide: {amount} {reservation.currency}', reservation.id, request=request)
+        return f'Remboursement de {amount} {reservation.currency} inscrit au folio de {guest}.'
+    if kind == ManagerApproval.ApprovalType.CANCELLATION:
+        if reservation.status == Reservation.ReservationStatus.CANCELED:
+            return 'Réservation déjà annulée.'
+        if reservation.status in {Reservation.ReservationStatus.PENDING, Reservation.ReservationStatus.CONFIRMED}:
+            reservation.status = Reservation.ReservationStatus.CANCELED
+            reservation.save(update_fields=['status'])
+            _write_audit(establishment, user, AuditLog.Action.UPDATE, 'Reservation', 'Reservation annulee apres validation', reservation.id, request=request)
+            return f'Réservation n° {reservation.id} de {guest} annulée.'
+        return f'Séjour « {reservation.get_status_display()} » : annulation à traiter par la Réception.'
+    return f'Check-out forcé autorisé pour {guest} : à effectuer depuis la Réception.'
 
 
 def _supplier_payload(supplier):
@@ -1440,6 +1487,52 @@ def _cash_closure_payload(closure):
 POS_NET_AMOUNT = ExpressionWrapper(F('total_amount') - F('refunded_amount'), output_field=DecimalField(max_digits=12, decimal_places=2))
 
 
+def _pos_realized_q():
+    """Vente Restaurant/Bar/Blanchisserie realisee : payee, transferee sur chambre, recue par le client,
+    OU commande room-service passee par le client depuis sa chambre. Cette derniere est inscrite sur sa
+    note (FolioCharge) des sa creation (voir public_room_service) : elle est due meme si le client n'a
+    pas encore clique « Recue » - sans ca, une commande Servie/Prete mais jamais confirmee par le client
+    n'apparaissait dans aucune vente (Restaurant et Bar restaient a 0). Annulees/remboursees exclues."""
+    return Q(status__in=[PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]) | (
+        Q(placed_by_guest=True, payment_method=PosOrder.PaymentMethod.ROOM_CHARGE)
+        & ~Q(status__in=[PosOrder.Status.VOID, PosOrder.Status.REFUNDED])
+    )
+
+
+# En-tete des documents imprimes par l'hotel (Parametres du Manager). Une valeur vide reprend
+# l'identite de l'hotel (nom, adresse, telephone, e-mail).
+RECEIPT_HEADER_FIELDS = {
+    'title': 120,
+    'tagline': 160,
+    'address': 240,
+    'phone': 60,
+    'email': 120,
+    'website': 160,
+    'legal_ids': 200,
+    'footer': 240,
+}
+
+
+def _hotel_receipt_header_raw(establishment):
+    raw = establishment.receipt_header if isinstance(establishment.receipt_header, dict) else {}
+    return {field: str(raw.get(field) or '') for field in RECEIPT_HEADER_FIELDS}
+
+
+def _hotel_receipt_header(establishment):
+    """En-tete effectif imprime sur les documents (valeurs saisies, sinon identite de l'hotel)."""
+    raw = _hotel_receipt_header_raw(establishment)
+    return {
+        'title': raw['title'] or establishment.name,
+        'tagline': raw['tagline'],
+        'address': raw['address'] or ', '.join(part for part in [establishment.address, establishment.city] if part),
+        'phone': raw['phone'] or establishment.phone,
+        'email': raw['email'] or establishment.email,
+        'website': raw['website'],
+        'legal_ids': raw['legal_ids'],
+        'footer': raw['footer'],
+    }
+
+
 def _cash_summary(establishment):
     # "Montant theorique" (et donc l'ecart calcule a chaque Cloture de caisse) : ne doit compter que
     # l'argent encaisse DEPUIS LA DERNIERE CLOTURE VALIDEE - comme un vrai tiroir-caisse remis a zero a
@@ -1484,7 +1577,7 @@ def _cash_summary(establishment):
     # room-service une fois confirmee recue par le client (voir le commentaire equivalent dans
     # `_management_summary` ci-dessous) - meme situation exactement (une dette room-charge en attente de
     # reglement au depart), simplement sous un autre nom de statut.
-    room_charge_total = _money(establishment.pos_orders.filter(status__in=[PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]).aggregate(total=Sum('total_amount'))['total'])
+    room_charge_total = _money(establishment.pos_orders.filter(_pos_realized_q()).exclude(status=PosOrder.Status.PAID).aggregate(total=Sum('total_amount'))['total'])
     deposits = _money(reception_charges.filter(service=FolioCharge.Service.DEPOSIT).aggregate(total=Sum('amount'))['total'])
     folio_payments = _money(reception_charges.filter(service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('amount'))['total'])
     folio_refunds = _money(reception_charges.filter(service=FolioCharge.Service.REFUND).aggregate(total=Sum('amount'))['total'])
@@ -1543,7 +1636,7 @@ def _management_summary(establishment):
     # au meme moment).
     pos_realized_statuses = [PosOrder.Status.PAID, PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED]
     pos_service_totals = {
-        service: _money(establishment.pos_orders.filter(service=service, status__in=pos_realized_statuses).aggregate(total=Sum(POS_NET_AMOUNT))['total'])
+        service: _money(establishment.pos_orders.filter(_pos_realized_q(), service=service).aggregate(total=Sum(POS_NET_AMOUNT))['total'])
         for service in [PosOrder.Service.RESTAURANT, PosOrder.Service.BAR, PosOrder.Service.LAUNDRY]
     }
     payment_total = _money(establishment.reservations.filter(folio_charges__service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('folio_charges__amount'))['total'])
@@ -3608,15 +3701,15 @@ def manager_period_finance(request):
             'paid_total': 0.0, 'room_charged_total': 0.0, 'orders_count': 0,
             'folio_collected': 0.0, 'cash_collected_total': 0.0,
             'collected_by_service': {key: 0.0 for key in service_keys},
-            'sales_by_service': {key: 0.0 for key in pos_service_keys},
+            'sales_by_service': {key: 0.0 for key in service_keys},
             'room_charged_by_service': {key: 0.0 for key in pos_service_keys},
         }
         if not date_from or not date_to:
             return empty
         orders = establishment.pos_orders.filter(
+            _pos_realized_q(),
             created_at__date__gte=date_from,
             created_at__date__lte=date_to,
-            status__in=paid_statuses,
         )
         totals = dict(empty)
         paid_by_service = {key: Decimal('0') for key in pos_service_keys}
@@ -3624,7 +3717,6 @@ def manager_period_finance(request):
         room_charged_by_service = {key: Decimal('0') for key in pos_service_keys}
         paid_total = Decimal('0')
         room_charged_total = Decimal('0')
-        room_charged_statuses = {PosOrder.Status.ROOM_CHARGED, PosOrder.Status.GUEST_RECEIVED}
         for row in orders.values('service', 'status', 'currency').annotate(net=Sum(POS_NET_AMOUNT), gross=Sum('total_amount')):
             net = _to_default(row['net'], row['currency'])
             service = row['service']
@@ -3632,7 +3724,8 @@ def manager_period_finance(request):
                 paid_total += net
                 if service in paid_by_service:
                     paid_by_service[service] += net
-            elif row['status'] in room_charged_statuses:
+            else:
+                # Transferee sur chambre, recue par le client, ou room-service en cours (deja sur la note).
                 room_charged_total += _to_default(row['gross'], row['currency'])
                 if service in room_charged_by_service:
                     room_charged_by_service[service] += net
@@ -3661,6 +3754,18 @@ def manager_period_finance(request):
         # Ventes par service (comptabilite d'engagement) : tout ce qui a ete vendu sur la periode,
         # paye sur le moment OU transfere sur la note chambre (room-service compris).
         totals['sales_by_service'] = {key: float(_money(sales_by_service[key])) for key in pos_service_keys}
+        # Hebergement vendu : sejours commences (check-in) ou termines dont l'arrivee tombe dans la
+        # periode (meme regle que le CA hebergement de la Direction), en devise principale.
+        accommodation_sales = Decimal('0')
+        stays = establishment.reservations.filter(
+            arrival_date__gte=date_from,
+            arrival_date__lte=date_to,
+            status__in=[Reservation.ReservationStatus.CHECKED_IN, Reservation.ReservationStatus.CHECKED_OUT],
+        )
+        for stay in stays:
+            amount = (_reservation_rate(stay) * _reservation_nights(stay)) - stay.discount
+            accommodation_sales += _to_default(max(amount, Decimal('0')), stay.currency)
+        totals['sales_by_service']['accommodation'] = float(_money(accommodation_sales))
         totals['room_charged_by_service'] = {key: float(_money(room_charged_by_service[key])) for key in pos_service_keys}
         return totals
 
@@ -3872,6 +3977,7 @@ def management_dashboard(request):
                 'address': establishment.address,
                 'latitude': float(establishment.latitude) if establishment.latitude is not None else None,
                 'longitude': float(establishment.longitude) if establishment.longitude is not None else None,
+                'receipt_header': _hotel_receipt_header_raw(establishment),
             },
         }
     )
@@ -3945,8 +4051,23 @@ def establishment_settings(request):
                 return JsonResponse({'error': 'Longitude invalide.'}, status=400)
             if establishment.longitude is not None and (establishment.longitude < Decimal('-180') or establishment.longitude > Decimal('180')):
                 return JsonResponse({'error': 'Longitude invalide.'}, status=400)
+        if 'receipt_header' in data:
+            incoming = data.get('receipt_header')
+            if not isinstance(incoming, dict):
+                return JsonResponse({'error': 'En-tête des documents invalide.'}, status=400)
+            header = _hotel_receipt_header_raw(establishment)
+            for field, max_length in RECEIPT_HEADER_FIELDS.items():
+                if field not in incoming:
+                    continue
+                value = str(incoming.get(field) or '').strip()
+                if len(value) > max_length:
+                    return JsonResponse({'error': f'En-tête des documents : texte trop long ({max_length} caractères maximum).'}, status=400)
+                if field == 'email' and value and not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', value):
+                    return JsonResponse({'error': "Adresse e-mail de l'en-tête invalide."}, status=400)
+                header[field] = value
+            establishment.receipt_header = header
 
-    establishment.save(update_fields=['name', 'phone', 'email', 'tax_rate', 'exchange_rate', 'default_currency', 'local_currency', 'is_public', 'city', 'address', 'latitude', 'longitude'])
+    establishment.save(update_fields=['name', 'phone', 'email', 'tax_rate', 'exchange_rate', 'default_currency', 'local_currency', 'is_public', 'city', 'address', 'latitude', 'longitude', 'receipt_header'])
     return JsonResponse({'settings': {
         'name': establishment.name,
         'phone': establishment.phone,
@@ -3960,6 +4081,7 @@ def establishment_settings(request):
         'address': establishment.address,
         'latitude': float(establishment.latitude) if establishment.latitude is not None else None,
         'longitude': float(establishment.longitude) if establishment.longitude is not None else None,
+        'receipt_header': _hotel_receipt_header_raw(establishment),
     }})
 
 
@@ -5160,16 +5282,28 @@ def manager_approval_collection(request):
         status = data.get('status') or approval.status
         if status not in [ManagerApproval.Status.APPROVED, ManagerApproval.Status.REJECTED]:
             return JsonResponse({'error': 'Décision manager invalide.'}, status=400)
+        if approval.status != ManagerApproval.Status.PENDING:
+            # Une demande deja tranchee ne se retraite pas : son effet (remise, remboursement...)
+            # serait applique une seconde fois.
+            return JsonResponse({'error': 'Cette demande a déjà été traitée.'}, status=409)
         approval.status = status
         approval.reviewed_by = request.user
-        approval.reviewed_note = (data.get('reviewed_note') or '').strip()
+        approval.reviewed_note = (data.get('reviewed_note') or '').strip()[:240]
         approval.reviewed_at = timezone.now()
-        approval.save(update_fields=['status', 'reviewed_by', 'reviewed_note', 'reviewed_at'])
+        with transaction.atomic():
+            if status == ManagerApproval.Status.APPROVED:
+                approval.applied_summary = _apply_manager_approval(approval, request.user, request)[:240]
+                approval.applied_at = timezone.now()
+            approval.save(update_fields=['status', 'reviewed_by', 'reviewed_note', 'reviewed_at', 'applied_summary', 'applied_at'])
         _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'ManagerApproval', f'Demande {approval.get_approval_type_display()} {approval.get_status_display()}', approval.id, request=request)
         _notify(
             establishment,
             f'Demande {approval.get_status_display().lower()}',
-            f'{approval.get_approval_type_display()} - {approval.reason}',
+            ' - '.join(part for part in [
+                f'{approval.get_approval_type_display()} - {approval.reason}',
+                approval.applied_summary,
+                f'Note : {approval.reviewed_note}' if approval.reviewed_note else '',
+            ] if part)[:240],
             Notification.NotificationType.FINANCE,
             Notification.Priority.NORMAL,
             approval.requested_by,
@@ -5477,6 +5611,8 @@ def establishment_overview(request, slug):
             'exchange_rate': float(establishment.exchange_rate),
             'currencies': [establishment.default_currency, establishment.local_currency],
             'is_public': establishment.is_public,
+            # En-tete imprime sur les factures, recus et tickets (Parametres du Manager).
+            'receipt_header': _hotel_receipt_header(establishment),
             'manager_configured': establishment.staff_members.filter(role=StaffMember.Role.MANAGER).exists(),
             'room_stats': _room_stats(establishment),
             'room_categories': [
@@ -6249,6 +6385,9 @@ def _platform_billing_payload(establishment, today):
         'suspension_date': _billing_suspension_date(due).isoformat() if state == 'overdue' else None,
         'suspended_for_nonpayment': establishment.suspended_for_nonpayment,
         'lifetime': establishment.lifetime_license,
+        # Debut de la periode que couvrira le PROCHAIN paiement (suite de ce qui est deja paye) :
+        # affiche dans le formulaire « Enregistrer un paiement » de la console.
+        'next_period_start': None if establishment.lifetime_license else _payment_period_start(establishment, today).isoformat(),
         'last_payment': {
             'paid_at': last_payment.paid_at.isoformat(),
             'amount': float(last_payment.amount),
@@ -6445,6 +6584,7 @@ def platform_overview(request):
             'default_trial_days': DEFAULT_TRIAL_DAYS,
         },
         'plans': [_plan_payload(plan) for plan in SubscriptionPlan.objects.all()],
+        'receipt_settings': _platform_settings_payload(PlatformSettings.load()),
         'cities': [{'city': row['city'], 'total': row['total']} for row in cities],
         'establishments': establishments,
     })
@@ -6599,6 +6739,15 @@ def platform_establishment_detail(request, slug):
         changes['position'] = [str(latitude) if latitude is not None else None, str(longitude) if longitude is not None else None]
     if not changes:
         return JsonResponse({'error': 'Aucune modification reçue.'}, status=400)
+    # Formule / licence a vie : l'hotel a paye une fois pour toutes, il ne peut jamais etre suspendu.
+    if _is_lifetime_hotel(establishment):
+        if 'subscription_status' in changes and establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+            return JsonResponse({'error': "Formule à vie : cet hôtel ne peut pas être suspendu."}, status=400)
+        if establishment.lifetime_license and establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+            # Licence a vie accordee a un hotel deja suspendu : il est reactive d'office.
+            changes['subscription_status'] = [establishment.subscription_status, Establishment.SubscriptionStatus.ACTIVE]
+            establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
+            establishment.suspended_for_nonpayment = False
     # Un hotel actif ou en essai dont l'echeance est deja depassee du delai de grace serait
     # resuspendu aussitot : on demande d'abord un paiement ou une nouvelle date.
     due = _billing_due_date(establishment)
@@ -6704,6 +6853,64 @@ def platform_plan_detail(request, plan_id):
 
 # --- Paiements d'abonnement -----------------------------------------------------------------
 
+def _is_lifetime_hotel(establishment):
+    """Licence a vie payee, ou formule a vie : jamais de suspension manuelle."""
+    plan = establishment.plan
+    return bool(establishment.lifetime_license or (plan and plan.billing_type == SubscriptionPlan.BillingType.LIFETIME))
+
+
+PLATFORM_SETTINGS_FIELDS = {
+    # champ : (longueur max, obligatoire)
+    'company_name': (120, True),
+    'tagline': (160, False),
+    'address': (240, False),
+    'phone': (60, False),
+    'email': (120, False),
+    'website': (160, False),
+    'legal_ids': (200, False),
+    'receipt_footer': (240, False),
+}
+
+
+def _platform_settings_payload(settings):
+    payload = {field: getattr(settings, field) for field in PLATFORM_SETTINGS_FIELDS}
+    payload['updated_at'] = settings.updated_at.isoformat() if settings.updated_at else None
+    payload['updated_by'] = (settings.updated_by.get_full_name() or settings.updated_by.username) if settings.updated_by else None
+    return payload
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'PATCH'])
+def platform_settings(request):
+    """Parametres de la plateforme (menu Parametres de la console) : en-tete des recus d'abonnement,
+    enregistre en base et repris sur chaque recu affiche ou imprime."""
+    user = _platform_user(request)
+    if user is None:
+        return JsonResponse({'error': PLATFORM_SESSION_EXPIRED}, status=401)
+    settings = PlatformSettings.load()
+    if request.method == 'GET':
+        return JsonResponse({'settings': _platform_settings_payload(settings)})
+    data = _payload(request)
+    changed = []
+    for field, (max_length, required) in PLATFORM_SETTINGS_FIELDS.items():
+        if field not in data:
+            continue
+        value = str(data.get(field) or '').strip()
+        if required and not value:
+            return JsonResponse({'error': "Le nom affiché sur les reçus est obligatoire."}, status=400)
+        if len(value) > max_length:
+            return JsonResponse({'error': f'Texte trop long ({max_length} caractères maximum).'}, status=400)
+        if field == 'email' and value and not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', value):
+            return JsonResponse({'error': 'Adresse e-mail invalide.'}, status=400)
+        setattr(settings, field, value)
+        changed.append(field)
+    if not changed:
+        return JsonResponse({'error': 'Aucune modification reçue.'}, status=400)
+    settings.updated_by = user
+    settings.save()
+    return JsonResponse({'settings': _platform_settings_payload(settings)})
+
+
 def _payment_period_start(establishment, today):
     """Debut de la periode payee : suite de la periode deja payee, fin de l'essai en cours, ou aujourd'hui."""
     status = establishment.subscription_status
@@ -6733,6 +6940,12 @@ def platform_establishment_payments(request, slug):
 
     data = _payload(request)
     today = timezone.localdate()
+    if establishment.lifetime_license:
+        lifetime_payment = establishment.subscription_payments.filter(is_lifetime=True).order_by('-paid_at', '-id').first()
+        receipt = f' (reçu {lifetime_payment.receipt_number})' if lifetime_payment else ''
+        return JsonResponse({
+            'error': f"Licence à vie déjà enregistrée{receipt} : cet hôtel ne paie plus d'abonnement.",
+        }, status=409)
     method = data.get('method') or ''
     if method not in SubscriptionPayment.Method.values:
         return JsonResponse({'error': 'Choisissez le moyen de paiement.'}, status=400)
@@ -6826,7 +7039,8 @@ def platform_establishment_payments(request, slug):
         if previous_status == Establishment.SubscriptionStatus.TRIAL:
             establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
         elif previous_status == Establishment.SubscriptionStatus.SUSPENDED and (
-            establishment.suspended_for_nonpayment or data.get('reactivate')
+            # Une licence a vie ne peut jamais rester suspendue : elle reactive toujours l'hotel.
+            is_lifetime or establishment.suspended_for_nonpayment or data.get('reactivate')
         ):
             establishment.subscription_status = Establishment.SubscriptionStatus.ACTIVE
             establishment.suspended_for_nonpayment = False

@@ -52,6 +52,10 @@ class Establishment(models.Model):
     # Vrai quand la suspension a ete declenchee automatiquement faute de paiement : un paiement
     # enregistre ensuite reactive l'hotel. Une suspension manuelle, elle, reste en place.
     suspended_for_nonpayment = models.BooleanField(default=False)
+    # En-tete et pied des documents imprimes par l'hotel (facture, recu, fiche client, ticket POS),
+    # modifiables par le Manager dans Parametres. Cles : title, tagline, address, phone, email,
+    # website, legal_ids, footer. Une cle vide reprend l'identite de l'hotel (nom, adresse...).
+    receipt_header = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
@@ -1090,6 +1094,10 @@ class ManagerApproval(models.Model):
     reviewed_note = models.CharField(max_length=240, blank=True)
     requested_at = models.DateTimeField(auto_now_add=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    # Effet applique automatiquement a la validation (remise ajoutee a la note, remboursement
+    # inscrit au folio, reservation annulee...) ou ce qu'il reste a faire a la Reception.
+    applied_at = models.DateTimeField(null=True, blank=True)
+    applied_summary = models.CharField(max_length=240, blank=True)
 
     class Meta:
         ordering = ('status', '-requested_at', '-id')
@@ -1335,3 +1343,32 @@ class SubscriptionPayment(models.Model):
 
     def __str__(self):
         return f'{self.receipt_number} - {self.establishment.name} - {self.amount} {self.currency}'
+
+
+class PlatformSettings(models.Model):
+    """Reglages de la plateforme Digit.Hotels, modifies par le super-utilisateur depuis la console
+    (menu Parametres). Un seul enregistrement (id = 1) : l'en-tete et le pied des recus d'abonnement."""
+
+    company_name = models.CharField(max_length=120, default='Digit.Hotels')
+    tagline = models.CharField(max_length=160, blank=True, default='by Chrismaz · logiciel de gestion hôtelière')
+    address = models.CharField(max_length=240, blank=True)
+    phone = models.CharField(max_length=60, blank=True)
+    email = models.CharField(max_length=120, blank=True)
+    website = models.CharField(max_length=160, blank=True)
+    # Identifiants legaux affiches sur le recu (RCCM, Id. Nat., NIF...).
+    legal_ids = models.CharField(max_length=200, blank=True)
+    receipt_footer = models.CharField(max_length=240, blank=True, default='Merci pour votre confiance.')
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    class Meta:
+        verbose_name = 'Paramètres de la plateforme'
+        verbose_name_plural = 'Paramètres de la plateforme'
+
+    def __str__(self):
+        return f'Paramètres de la plateforme ({self.company_name})'
+
+    @classmethod
+    def load(cls):
+        settings, _ = cls.objects.get_or_create(pk=1)
+        return settings

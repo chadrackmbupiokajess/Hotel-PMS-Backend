@@ -86,6 +86,7 @@ urlpatterns = [
     path('api/platform/plans/', views.platform_plan_collection, name='platform_plan_collection'),
     path('api/platform/plans/<int:plan_id>/', views.platform_plan_detail, name='platform_plan_detail'),
     path('api/platform/payments/', views.platform_payment_collection, name='platform_payment_collection'),
+    path('api/platform/settings/', views.platform_settings, name='platform_settings'),
     path('api/establishments/register/', views.register_establishment, name='register_establishment'),
     path('api/establishments/<slug:slug>/manager/', views.create_establishment_manager, name='create_establishment_manager'),
     path('api/establishments/<slug:slug>/overview/', views.establishment_overview, name='establishment_overview'),

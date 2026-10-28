@@ -1480,6 +1480,81 @@ class PlatformConsoleTests(TestCase):
         self.assertEqual(custom.status_code, 201)
         self.assertTrue(custom.json()['establishment']['billing']['lifetime'])
 
+    def test_lifetime_hotel_is_never_suspended_nor_paid_twice(self):
+        token = self.platform_token()
+        detail = reverse('platform_establishment_detail', args=['hotelconsole'])
+        first = self.record_payment(token, 'hotelconsole', amount='700', lifetime=True)
+        self.assertEqual(first.status_code, 201)
+        receipt = first.json()['payment']['receipt_number']
+
+        # Plus de second paiement : la licence a vie est deja reglee.
+        again = self.record_payment(token, 'hotelconsole', amount='49', months=1)
+        self.assertEqual(again.status_code, 409)
+        self.assertIn(receipt, again.json()['error'])
+        from .models import SubscriptionPayment
+        self.assertEqual(SubscriptionPayment.objects.filter(establishment__slug='hotelconsole').count(), 1)
+
+        # Jamais de suspension manuelle.
+        refused = self.client.patch(
+            detail,
+            data=json.dumps({'subscription_status': 'suspended'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(refused.status_code, 400)
+        self.assertEqual(Establishment.objects.get(slug='hotelconsole').subscription_status, 'active')
+
+        # Une licence a vie accordee a un hotel suspendu le reactive d'office.
+        Establishment.objects.filter(slug='hotelconsole').update(lifetime_license=False, subscription_status='suspended')
+        granted = self.client.patch(
+            detail,
+            data=json.dumps({'lifetime_license': True}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(granted.status_code, 200, granted.content)
+        self.assertEqual(granted.json()['establishment']['subscription_status'], 'active')
+        self.assertIsNone(granted.json()['establishment']['billing']['next_period_start'])
+
+    def test_monthly_billing_exposes_next_period_start(self):
+        from datetime import date, timedelta
+        from django.utils import timezone
+
+        token = self.platform_token()
+        paid = self.record_payment(token, 'hotelconsole', amount='49', months=1).json()
+        period_end = paid['payment']['period_end']
+        self.assertEqual(
+            paid['establishment']['billing']['next_period_start'],
+            (date.fromisoformat(period_end) + timedelta(days=1)).isoformat(),
+        )
+        self.assertLessEqual(timezone.localdate(), date.fromisoformat(period_end))
+
+    def test_platform_settings_edit_receipt_header(self):
+        token = self.platform_token()
+        url = reverse('platform_settings')
+        self.assertEqual(self.client.get(url).status_code, 401)
+        initial = self.client.get(url, HTTP_X_PLATFORM_TOKEN=token).json()['settings']
+        self.assertEqual(initial['company_name'], 'Digit.Hotels')
+        saved = self.client.patch(
+            url,
+            data=json.dumps({'company_name': 'Chrismaz SARL', 'phone': '+243 900 000 000', 'legal_ids': 'RCCM CD/GOM/123', 'receipt_footer': 'Merci !'}),
+            content_type='application/json',
+            HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(saved.json()['settings']['company_name'], 'Chrismaz SARL')
+        self.assertEqual(saved.json()['settings']['updated_by'], 'plateforme')
+        overview = self.client.get(reverse('platform_overview'), HTTP_X_PLATFORM_TOKEN=token).json()
+        self.assertEqual(overview['receipt_settings']['legal_ids'], 'RCCM CD/GOM/123')
+        empty_name = self.client.patch(
+            url, data=json.dumps({'company_name': '  '}), content_type='application/json', HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(empty_name.status_code, 400)
+        bad_mail = self.client.patch(
+            url, data=json.dumps({'email': 'pas-un-mail'}), content_type='application/json', HTTP_X_PLATFORM_TOKEN=token,
+        )
+        self.assertEqual(bad_mail.status_code, 400)
+
     def test_plan_amount_is_computed_by_server_and_period_report_is_exact(self):
         from datetime import timedelta
         from django.utils import timezone
@@ -2140,6 +2215,92 @@ class MultiCurrencyBillingTests(TestCase):
         summary = _folio_summary(self.reservation)
         self.assertEqual(summary['service_total'], 1.0)
         self.assertEqual(summary['payment_total'], 2.0)
+
+    def test_guest_room_service_counts_as_sale_before_guest_confirms(self):
+        # Commande du client depuis sa chambre, pas encore confirmee « Recue » : deja sur sa note,
+        # donc deja une vente Bar (avant, Restaurant/Bar restaient a 0).
+        url = reverse('public_room_service', args=['hoteldevises', '102', 'C8AS3T'])
+        created = self.client.post(url, data=json.dumps({'items': [{'product_id': self.coca.id, 'quantity': 2}]}), content_type='application/json')
+        self.assertEqual(created.status_code, 201, created.content)
+        today = timezone.localdate().isoformat()
+        current = self.client.get(
+            reverse('manager_period_finance'), {'from': today, 'to': today}, HTTP_X_STAFF_TOKEN=self.manager_token,
+        ).json()['current']
+        self.assertEqual(current['sales_by_service']['bar'], 2.5)
+        self.assertEqual(current['room_charged_by_service']['bar'], 2.5)
+        # Hebergement vendu : sejour en cours arrive aujourd'hui (50 USD la nuit).
+        self.assertEqual(current['sales_by_service']['accommodation'], 50.0)
+
+    def approval(self, approval_type, amount='10', **extra):
+        body = {'approval_type': approval_type, 'reservation_id': self.reservation.id, 'amount': amount, 'reason': 'Geste commercial', 'currency': 'USD'}
+        body.update(extra)
+        created = self.client.post(reverse('manager_approval_collection'), data=json.dumps(body), content_type='application/json', HTTP_X_STAFF_TOKEN=self.manager_token)
+        self.assertEqual(created.status_code, 201, created.content)
+        return created.json()['approval']['id']
+
+    def decide(self, approval_id, status='approved', note=''):
+        return self.client.patch(
+            reverse('manager_approval_collection'),
+            data=json.dumps({'approval_id': approval_id, 'status': status, 'reviewed_note': note}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+
+    def test_approved_discount_and_refund_are_applied_once(self):
+        discount_id = self.approval('discount', amount='28000', currency='CDF')
+        decided = self.decide(discount_id, note='OK client fidèle')
+        self.assertEqual(decided.status_code, 200, decided.content)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.discount, Decimal('10.00'))
+        self.assertIn('Remise de 10.00 USD', decided.json()['approval']['applied_summary'])
+        self.assertIsNotNone(decided.json()['approval']['applied_at'])
+        # Deja traitee : pas de seconde application.
+        self.assertEqual(self.decide(discount_id).status_code, 409)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.discount, Decimal('10.00'))
+
+        refund_id = self.approval('refund', amount='5')
+        self.assertEqual(self.decide(refund_id).status_code, 200)
+        refund = FolioCharge.objects.get(reservation=self.reservation, service=FolioCharge.Service.REFUND)
+        self.assertEqual(refund.amount, Decimal('5.00'))
+
+        rejected_id = self.approval('refund', amount='7')
+        rejected = self.decide(rejected_id, status='rejected')
+        self.assertEqual(rejected.json()['approval']['applied_summary'], '')
+        self.assertEqual(FolioCharge.objects.filter(reservation=self.reservation, service=FolioCharge.Service.REFUND).count(), 1)
+
+    def test_approved_cancellation_only_cancels_future_reservation(self):
+        in_house = self.approval('cancellation', amount='0')
+        summary = self.decide(in_house).json()['approval']['applied_summary']
+        self.assertIn('Réception', summary)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.status, Reservation.ReservationStatus.CHECKED_IN)
+        Reservation.objects.filter(id=self.reservation.id).update(status=Reservation.ReservationStatus.CONFIRMED)
+        future = self.approval('cancellation', amount='0')
+        self.decide(future)
+        self.reservation.refresh_from_db()
+        self.assertEqual(self.reservation.status, Reservation.ReservationStatus.CANCELED)
+
+    def test_manager_edits_document_header(self):
+        saved = self.client.patch(
+            reverse('establishment_settings'),
+            data=json.dumps({'receipt_header': {'tagline': 'Hôtel 3 étoiles', 'legal_ids': 'RCCM 123\nNIF 456', 'footer': 'Merci !'}}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual(saved.json()['settings']['receipt_header']['legal_ids'], 'RCCM 123\nNIF 456')
+        header = self.client.get(reverse('establishment_overview', args=['hoteldevises'])).json()['receipt_header']
+        # Champs laisses vides : identite de l'hotel.
+        self.assertEqual(header['title'], 'Hotel Devises')
+        self.assertEqual(header['tagline'], 'Hôtel 3 étoiles')
+        bad = self.client.patch(
+            reverse('establishment_settings'),
+            data=json.dumps({'receipt_header': {'email': 'pas-un-mail'}}),
+            content_type='application/json',
+            HTTP_X_STAFF_TOKEN=self.manager_token,
+        )
+        self.assertEqual(bad.status_code, 400)
 
     def test_period_finance_splits_collected_money_by_service(self):
         # Une consommation Bar transferee sur la chambre puis reglee a la Reception doit compter
