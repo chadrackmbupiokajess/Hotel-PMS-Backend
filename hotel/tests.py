@@ -1016,9 +1016,9 @@ class EstablishmentOnboardingTests(TestCase):
         product_id = self.client.post(
             reverse('stock_product_collection'),
             data=json.dumps({
-                'name': 'Diner complet',
-                'zone': 'restaurant',
-                'unit': 'plat',
+                'name': 'Bouteille de vin',
+                'zone': 'bar',
+                'unit': 'bouteille',
                 'quantity': '5',
                 'min_threshold': '1',
                 'unit_cost': '20',
@@ -1070,7 +1070,7 @@ class EstablishmentOnboardingTests(TestCase):
         response = self.client.post(
             reverse('pos_order_collection'),
             data=json.dumps({
-                'service': 'restaurant',
+                'service': 'bar',
                 'payment_method': 'room_charge',
                 'reservation_id': reservation_id,
                 'items': [{'product_id': product_id, 'quantity': '1'}],
@@ -1081,8 +1081,50 @@ class EstablishmentOnboardingTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json()['order']['status'], 'room_charged')
         self.assertEqual(response.json()['order']['room']['number'], '901')
-        self.assertEqual(FolioCharge.objects.filter(reservation_id=reservation_id, service='restaurant').count(), 1)
+        self.assertEqual(FolioCharge.objects.filter(reservation_id=reservation_id, service='bar').count(), 1)
         self.assertEqual(StockProduct.objects.get(id=product_id).quantity, 4)
+
+    def test_server_never_sees_nor_creates_restaurant_orders(self):
+        self.register_hotel('Hotel Bar Only', 'manager@bar-only.test')
+        for name, zone in [('Poulet mayo', 'restaurant'), ('Primus', 'bar')]:
+            self.client.post(
+                reverse('stock_product_collection'),
+                data=json.dumps({'name': name, 'zone': zone, 'unit': 'piece', 'quantity': '5', 'min_threshold': '1', 'unit_cost': '5', 'currency': 'USD'}),
+                content_type='application/json',
+            )
+        restaurant_product = StockProduct.objects.get(name='Poulet mayo')
+        manager_order = self.client.post(
+            reverse('pos_order_collection'),
+            data=json.dumps({'service': 'restaurant', 'items': [{'product_id': restaurant_product.id, 'quantity': '1'}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(manager_order.status_code, 201)
+        self.client.post(
+            reverse('staff_collection'),
+            data=json.dumps({'name': 'Barman', 'email': 'barman@bar-only.test', 'password': 'password123', 'role': StaffMember.Role.SERVER}),
+            content_type='application/json',
+        )
+        self.client = self.client_class()
+        self.client.post(
+            reverse('login_staff'),
+            data=json.dumps({'identifier': 'barman@bar-only.test', 'hotel_slug': 'hotelbaronly', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        listing = self.client.get(reverse('pos_order_collection')).json()
+        self.assertFalse([order for order in listing['orders'] if order['service'] == 'restaurant'])
+        self.assertEqual({product['zone'] for product in listing['products']}, {'bar'})
+        refused = self.client.post(
+            reverse('pos_order_collection'),
+            data=json.dumps({'service': 'restaurant', 'items': [{'product_id': restaurant_product.id, 'quantity': '1'}]}),
+            content_type='application/json',
+        )
+        self.assertEqual(refused.status_code, 403)
+        detail = self.client.patch(
+            reverse('pos_order_detail', args=[manager_order.json()['order']['id']]),
+            data=json.dumps({'action': 'status', 'status': 'ready'}),
+            content_type='application/json',
+        )
+        self.assertEqual(detail.status_code, 403)
 
     def test_reception_can_update_reservation_and_prevent_overlap(self):
         self.register_hotel('Hotel Edit Stay', 'manager@edit-stay.test')

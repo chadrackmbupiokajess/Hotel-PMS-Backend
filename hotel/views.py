@@ -1045,7 +1045,7 @@ def _notify_order_ready_for_delivery(order, ready_by=None):
             related_order_ids=[order.id],
         )
         return
-    if order.table_id:
+    if order.table_id and order.service != PosOrder.Service.RESTAURANT:
         if order.assigned_server_id:
             recipients = [order.assigned_server.user]
         else:
@@ -4190,12 +4190,18 @@ def pos_order_collection(request):
         return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
 
     establishment = current_staff.establishment
-    pos_zones = [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
+    # Serveur/Barman : uniquement son perimetre (Bar et Blanchisserie). Le Restaurant (plats) est
+    # prepare et suivi par la Cuisine : il ne le voit pas et ne peut pas en saisir.
+    is_server = current_staff.role == StaffMember.Role.SERVER
+    pos_zones = [StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY] if is_server else [StockProduct.Zone.RESTAURANT, StockProduct.Zone.BAR, StockProduct.Zone.LAUNDRY]
     # Un plat propose par la Cuisine n'est vendable qu'une fois son prix fixe par le Manager.
     products = establishment.stock_products.filter(zone__in=pos_zones, price_pending=False)
 
     if request.method == 'GET':
-        orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')[:40]
+        orders = establishment.pos_orders.select_related('room', 'reservation', 'created_by', 'table', 'assigned_server', 'assigned_server__user', 'assigned_housekeeper', 'assigned_housekeeper__user').prefetch_related('items', 'items__product')
+        if is_server:
+            orders = orders.exclude(service=PosOrder.Service.RESTAURANT)
+        orders = orders[:40]
         checked_in_reservations = establishment.reservations.select_related('room', 'guest', 'room__category').filter(status=Reservation.ReservationStatus.CHECKED_IN)
         return JsonResponse({
             'products': [_stock_product_payload(product) for product in products],
@@ -4219,6 +4225,8 @@ def pos_order_collection(request):
 
     if service not in PosOrder.Service.values:
         return JsonResponse({'error': 'Service POS invalide.'}, status=400)
+    if is_server and service == PosOrder.Service.RESTAURANT:
+        return JsonResponse({'error': "Le Restaurant est géré par la Cuisine : le Serveur / Barman saisit le Bar et la Blanchisserie."}, status=403)
     if customer_type not in PosOrder.CustomerType.values:
         return JsonResponse({'error': 'Type client invalide.'}, status=400)
     if payment_method not in PosOrder.PaymentMethod.values:
@@ -4471,6 +4479,8 @@ def pos_order_detail(request, order_id):
         id=order_id,
         establishment=establishment,
     )
+    if current_staff.role == StaffMember.Role.SERVER and order.service == PosOrder.Service.RESTAURANT:
+        return JsonResponse({'error': 'Commande Restaurant : gérée par la Cuisine.'}, status=403)
     data = _payload(request)
     action = (data.get('action') or '').strip()
     open_statuses = {PosOrder.Status.OPEN, PosOrder.Status.HELD, PosOrder.Status.SENT, PosOrder.Status.RECEIVED, PosOrder.Status.PREPARING, PosOrder.Status.READY, PosOrder.Status.SERVED}
