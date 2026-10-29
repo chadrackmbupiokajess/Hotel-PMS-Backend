@@ -2834,6 +2834,55 @@ class PublicSiteContentTests(TestCase):
         self.assertEqual([item['name'] for item in public['categories']], ['Suite VIP'])
         self.assertEqual(public['categories'][0]['public']['surface'], '38 m²')
 
+    def test_manager_changes_category_name_and_price(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from .models import Guest, Reservation
+
+        guest = Guest.objects.create(establishment=self.hotel, full_name='Client Ancien Tarif')
+        today = timezone.localdate()
+        booked = Reservation.objects.create(
+            establishment=self.hotel, guest=guest, room=self.standard.rooms.first(), arrival_date=today + timedelta(days=3),
+            departure_date=today + timedelta(days=5), nightly_rate=50, currency='USD', status=Reservation.ReservationStatus.CONFIRMED,
+        )
+        url = reverse('room_category_detail', args=[self.standard.id])
+        self.assertEqual(self.client.patch(url, data='{}', content_type='application/json').status_code, 401)
+
+        changed = self.manager('patch', url, data=json.dumps({'nightly_rate': '65,5', 'name': 'Standard Confort'}), content_type='application/json')
+        self.assertEqual(changed.status_code, 200, changed.content)
+        self.assertEqual(changed.json()['category']['nightly_rate'], 65.5)
+        self.assertEqual(changed.json()['category']['name'], 'Standard Confort')
+        public = self.client.get(reverse('public_establishment_site', args=['hotelvitrine'])).json()
+        self.assertIn(('Standard Confort', 65.5), [(item['name'], item['nightly_rate']) for item in public['categories']])
+        # Une reservation deja faite garde son tarif.
+        booked.refresh_from_db()
+        self.assertEqual(float(booked.nightly_rate), 50)
+
+        duplicate = self.manager('patch', url, data=json.dumps({'name': 'suite vip'}), content_type='application/json')
+        self.assertEqual(duplicate.status_code, 409)
+        negative = self.manager('patch', url, data=json.dumps({'nightly_rate': -1}), content_type='application/json')
+        self.assertEqual(negative.status_code, 400)
+        listed = self.manager('get', reverse('room_category_collection')).json()['categories']
+        self.assertEqual(len(listed), 2)
+
+    def test_site_editor_saves_category_price_with_the_fiche(self):
+        editor = self.manager('get', reverse('management_public_site')).json()
+        suite = next(item for item in editor['categories'] if item['id'] == self.suite.id)
+        profile = dict(suite['profile'], surface='40 m²', pricing={'name': 'Suite VIP', 'nightly_rate': 140, 'currency': 'USD'})
+        saved = self.manager('patch', reverse('management_public_site'), data=json.dumps({'categories': {str(self.suite.id): profile}}), content_type='application/json')
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.suite.refresh_from_db()
+        self.assertEqual(float(self.suite.nightly_rate), 140)
+        self.assertEqual(self.suite.public_profile['surface'], '40 m²')
+        # Tarif refuse : rien n'est enregistre (ni le tarif, ni la fiche).
+        bad = dict(profile, surface='99 m²', pricing={'nightly_rate': 'abc'})
+        refused = self.manager('patch', reverse('management_public_site'), data=json.dumps({'categories': {str(self.suite.id): bad}}), content_type='application/json')
+        self.assertEqual(refused.status_code, 400)
+        self.suite.refresh_from_db()
+        self.assertEqual(self.suite.public_profile['surface'], '40 m²')
+
     def test_images_are_stored_on_server_and_used_in_content(self):
         refused = self.upload(b'<script>alert(1)</script>', name='x.png')
         self.assertEqual(refused.status_code, 400)
@@ -2877,3 +2926,58 @@ class PublicSiteContentTests(TestCase):
         self.assertEqual(public['site']['hero']['image'], '')
         suite = next(item for item in public['categories'] if item['id'] == self.suite.id)
         self.assertEqual(suite['public']['photos'], ['https://exemple.test/suite.jpg'])
+
+
+class RoomInventoryTests(TestCase):
+    """Manager : creer une categorie, modifier une chambre, supprimer une chambre jamais reservee."""
+
+    def setUp(self):
+        response = self.client.post(
+            reverse('register_establishment'),
+            data=json.dumps({'name': 'Hotel Inventaire', 'manager_name': 'Ina Manager', 'manager_email': 'ina@inventaire.test', 'password': 'password123'}),
+            content_type='application/json',
+        )
+        self.token = response.json()['token']
+        self.hotel = Establishment.objects.get(slug='hotelinventaire')
+        self.client.logout()
+        self.standard = RoomCategory.objects.create(establishment=self.hotel, name='Standard', nightly_rate=50, currency='USD')
+        self.room = Room.objects.create(establishment=self.hotel, category=self.standard, number='101')
+        Room.objects.create(establishment=self.hotel, category=self.standard, number='102')
+
+    def call(self, method, url, payload=None):
+        kwargs = {'HTTP_X_STAFF_TOKEN': self.token}
+        if payload is not None:
+            kwargs.update(data=json.dumps(payload), content_type='application/json')
+        return getattr(self.client, method)(url, **kwargs)
+
+    def test_create_category_then_move_and_renumber_room(self):
+        created = self.call('post', reverse('room_category_collection'), {'name': 'Suite', 'nightly_rate': '120', 'currency': 'usd'})
+        self.assertEqual(created.status_code, 201, created.content)
+        suite_id = created.json()['category']['id']
+        self.assertEqual(created.json()['category']['currency'], 'USD')
+        self.assertEqual(self.call('post', reverse('room_category_collection'), {'name': 'suite', 'nightly_rate': 90}).status_code, 409)
+        self.assertEqual(self.call('post', reverse('room_category_collection'), {'name': 'Junior', 'nightly_rate': 'x'}).status_code, 400)
+
+        moved = self.call('patch', reverse('room_detail', args=[self.room.id]), {'number': '201', 'category_id': suite_id})
+        self.assertEqual(moved.status_code, 200, moved.content)
+        self.assertEqual(moved.json()['room']['number'], '201')
+        self.assertEqual(moved.json()['room']['nightly_rate'], 120)
+        self.assertEqual(self.call('patch', reverse('room_detail', args=[self.room.id]), {'number': '102'}).status_code, 409)
+        self.assertEqual(self.call('patch', reverse('room_detail', args=[self.room.id]), {'category_id': 999999}).status_code, 400)
+
+    def test_delete_only_rooms_without_reservations(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from .models import Guest, Reservation
+
+        guest = Guest.objects.create(establishment=self.hotel, full_name='Client')
+        today = timezone.localdate()
+        Reservation.objects.create(establishment=self.hotel, guest=guest, room=self.room, arrival_date=today, departure_date=today + timedelta(days=1), nightly_rate=50, currency='USD')
+        refused = self.call('delete', reverse('room_detail', args=[self.room.id]))
+        self.assertEqual(refused.status_code, 409)
+        empty = Room.objects.get(establishment=self.hotel, number='102')
+        self.assertEqual(self.call('delete', reverse('room_detail', args=[empty.id])).status_code, 200)
+        self.assertFalse(Room.objects.filter(id=empty.id).exists())
+        self.assertEqual(self.client.delete(reverse('room_detail', args=[self.room.id])).status_code, 401)

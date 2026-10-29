@@ -2108,6 +2108,191 @@ def room_collection(request):
     )
 
 
+def _room_category_payload(category):
+    return {
+        'id': category.id,
+        'name': category.name,
+        'nightly_rate': float(category.nightly_rate),
+        'currency': category.currency,
+        'rooms': category.rooms.count(),
+        'available_rooms': category.rooms.filter(status=Room.RoomStatus.AVAILABLE).count(),
+    }
+
+
+def _apply_category_pricing(category, data, request=None):
+    """Modifie le nom, le tarif de nuit et/ou la devise d'une categorie de chambre.
+
+    Retourne (None, erreur, code HTTP) en cas de refus, sinon (champs modifies, None, None).
+    Les reservations deja enregistrees gardent leur propre tarif (Reservation.nightly_rate) :
+    le nouveau prix ne s'applique qu'aux nouvelles reservations et au site public.
+    """
+    if not isinstance(data, dict):
+        return None, 'Données de catégorie invalides.', 400
+    changes = {}
+    if 'name' in data:
+        name = (str(data.get('name') or '')).strip()[:80]
+        if not name:
+            return None, 'Le nom de la catégorie est obligatoire.', 400
+        if name != category.name:
+            if category.establishment.room_categories.filter(name__iexact=name).exclude(id=category.id).exists():
+                return None, f'Une catégorie « {name} » existe déjà.', 409
+            changes['name'] = (category.name, name)
+            category.name = name
+    if 'nightly_rate' in data:
+        try:
+            rate = Decimal(str(data.get('nightly_rate')).replace(',', '.')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError, TypeError):
+            return None, 'Tarif de nuit invalide.', 400
+        if rate < 0 or rate > Decimal('99999999.99'):
+            return None, 'Le tarif de nuit doit être positif.', 400
+        if rate != category.nightly_rate:
+            changes['nightly_rate'] = (str(category.nightly_rate), str(rate))
+            category.nightly_rate = rate
+    if 'currency' in data:
+        currency = (str(data.get('currency') or '')).strip().upper()
+        if not re.match(r'^[A-Z]{3}$', currency):
+            return None, 'La devise doit contenir 3 lettres.', 400
+        if currency != category.currency:
+            changes['currency'] = (category.currency, currency)
+            category.currency = currency
+    if changes:
+        category.save(update_fields=[field for field in ('name', 'nightly_rate', 'currency') if field in changes])
+        summary = ', '.join(f'{field} {old} -> {new}' for field, (old, new) in changes.items())
+        _write_audit(
+            category.establishment,
+            request.user if request is not None else None,
+            AuditLog.Action.UPDATE,
+            'RoomCategory',
+            f'Catégorie {category.name} modifiée : {summary}',
+            category.id,
+            old_value={field: old for field, (old, _) in changes.items()},
+            new_value={field: new for field, (_, new) in changes.items()},
+            request=request,
+        )
+    return changes, None, None
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def room_category_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    establishment = current_staff.establishment
+    if request.method == 'POST':
+        if current_staff.role != StaffMember.Role.MANAGER:
+            return JsonResponse({'error': 'Seul le Manager / Directeur peut créer une catégorie.'}, status=403)
+        try:
+            data = _payload(request)
+        except (ValueError, UnicodeDecodeError):
+            return JsonResponse({'error': 'Données invalides.'}, status=400)
+        name = (str(data.get('name') or '')).strip()[:80]
+        if not name:
+            return JsonResponse({'error': 'Le nom de la catégorie est obligatoire.'}, status=400)
+        if establishment.room_categories.filter(name__iexact=name).exists():
+            return JsonResponse({'error': f'Une catégorie « {name} » existe déjà.'}, status=409)
+        try:
+            rate = Decimal(str(data.get('nightly_rate')).replace(',', '.')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError, TypeError):
+            return JsonResponse({'error': 'Tarif de nuit invalide.'}, status=400)
+        if rate < 0 or rate > Decimal('99999999.99'):
+            return JsonResponse({'error': 'Le tarif de nuit doit être positif.'}, status=400)
+        currency = (str(data.get('currency') or establishment.default_currency)).strip().upper()
+        if not re.match(r'^[A-Z]{3}$', currency):
+            return JsonResponse({'error': 'La devise doit contenir 3 lettres.'}, status=400)
+        category = RoomCategory.objects.create(establishment=establishment, name=name, nightly_rate=rate, currency=currency)
+        _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'RoomCategory', f'Catégorie {category.name} créée ({category.nightly_rate} {category.currency} / nuit)', category.id, request=request)
+        return JsonResponse({'category': _room_category_payload(category)}, status=201)
+    categories = establishment.room_categories.all()
+    return JsonResponse({'categories': [_room_category_payload(category) for category in categories]})
+
+
+def _room_payload(room):
+    return {
+        'id': room.id,
+        'number': room.number,
+        'category': {
+            'id': room.category.id,
+            'name': room.category.name,
+            'nightly_rate': float(room.category.nightly_rate),
+            'currency': room.category.currency,
+        },
+        'category_name': room.category.name,
+        'nightly_rate': float(room.category.nightly_rate),
+        'currency': room.category.currency,
+        'status': room.status,
+        'housekeeping_status': room.housekeeping_status,
+        'reservations': room.reservations.count(),
+    }
+
+
+@csrf_exempt
+@require_http_methods(['PATCH', 'DELETE'])
+def room_detail(request, room_id):
+    """Manager : modifier le numero ou la categorie d'une chambre, ou supprimer une chambre jamais reservee."""
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if current_staff.role != StaffMember.Role.MANAGER:
+        return JsonResponse({'error': 'Seul le Manager / Directeur peut modifier les chambres.'}, status=403)
+    establishment = current_staff.establishment
+    room = get_object_or_404(establishment.rooms.select_related('category'), id=room_id)
+
+    if request.method == 'DELETE':
+        if room.reservations.exists():
+            return JsonResponse({'error': f'La chambre {room.number} a déjà des réservations : elle ne peut pas être supprimée. Mettez-la plutôt hors service.'}, status=409)
+        number = room.number
+        room.delete()
+        _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'Room', f'Chambre {number} supprimée', room_id, request=request)
+        return JsonResponse({'deleted': room_id})
+
+    try:
+        data = _payload(request)
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({'error': 'Données invalides.'}, status=400)
+    changes = []
+    if 'number' in data:
+        number = (str(data.get('number') or '')).strip()[:12]
+        if not number:
+            return JsonResponse({'error': 'Le numéro de chambre est obligatoire.'}, status=400)
+        if number != room.number:
+            if establishment.rooms.filter(number=number).exclude(id=room.id).exists():
+                return JsonResponse({'error': f'La chambre {number} existe déjà.'}, status=409)
+            changes.append(f'numéro {room.number} -> {number}')
+            room.number = number
+    if 'category_id' in data:
+        try:
+            category = establishment.room_categories.get(id=int(data.get('category_id')))
+        except (RoomCategory.DoesNotExist, TypeError, ValueError):
+            return JsonResponse({'error': 'Catégorie invalide.'}, status=400)
+        if category.id != room.category_id:
+            changes.append(f'catégorie {room.category.name} -> {category.name}')
+            room.category = category
+    if changes:
+        room.save(update_fields=['number', 'category'])
+        _write_audit(establishment, request.user, AuditLog.Action.UPDATE, 'Room', f'Chambre {room.number} modifiée : {", ".join(changes)}', room.id, request=request)
+    return JsonResponse({'room': _room_payload(room)})
+
+
+@csrf_exempt
+@require_http_methods(['PATCH'])
+def room_category_detail(request, category_id):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if current_staff.role != StaffMember.Role.MANAGER:
+        return JsonResponse({'error': 'Seul le Manager / Directeur peut modifier les tarifs.'}, status=403)
+    category = get_object_or_404(current_staff.establishment.room_categories, id=category_id)
+    try:
+        data = _payload(request)
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({'error': 'Données invalides.'}, status=400)
+    _, error, status = _apply_category_pricing(category, data, request)
+    if error:
+        return JsonResponse({'error': error}, status=status)
+    return JsonResponse({'category': _room_category_payload(category)})
+
+
 @csrf_exempt
 @require_http_methods(['PATCH'])
 def room_housekeeping_status(request, room_id):
@@ -5972,6 +6157,13 @@ def management_public_site(request):
                     incoming = profiles.get(str(category.id))
                     if incoming is None:
                         continue
+                    # Nom et tarif de la categorie, modifiables depuis la fiche de la chambre.
+                    pricing = incoming.get('pricing') if isinstance(incoming, dict) else None
+                    if pricing is not None:
+                        _, pricing_error, pricing_status = _apply_category_pricing(category, pricing, request)
+                        if pricing_error:
+                            transaction.set_rollback(True)
+                            return JsonResponse({'error': f'{category.name} : {pricing_error}'}, status=pricing_status)
                     default = public_site.default_category_profile(category.name)
                     cleaned = public_site.clean_category_profile(incoming, default, image_ids)
                     category.public_profile = public_site.stored_diff(cleaned, default)
