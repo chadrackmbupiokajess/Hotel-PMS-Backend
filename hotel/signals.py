@@ -9,7 +9,7 @@ rafraichissement de secours du navigateur (AJAX lent) couvre ces cas.
 from django.apps import apps
 from django.db.models.signals import post_delete, post_save
 
-from .realtime import broadcast_guest_event, broadcast_hotel_event, broadcast_hotel_guests_event
+from .realtime import broadcast_guest_event, broadcast_hotel_event, broadcast_hotel_guests_event, broadcast_public_event
 
 TOPICS = {
     'Establishment': 'settings',
@@ -51,6 +51,7 @@ TOPICS = {
     'PurchaseOrderLine': 'stock',
     'PurchaseRequest': 'stock',
     'ManagerApproval': 'approvals',
+    'SiteImage': 'settings',
 }
 
 # Ce que voit le client depuis sa chambre (page « commande en chambre ») : sujet envoye aux
@@ -66,6 +67,16 @@ GUEST_TOPICS = {
 # Le menu (produits disponibles) est commun a tous les clients connectes de l'hotel.
 GUEST_HOTEL_TOPICS = {
     'StockProduct': 'menu',
+}
+
+# Site public (visiteurs sans compte) : contenu et photos geres par le Manager ("site"), et tout ce
+# qui change le nombre de chambres libres affiche ("rooms"). Groupe public-<hotel>.
+PUBLIC_TOPICS = {
+    'Establishment': 'site',
+    'SiteImage': 'site',
+    'RoomCategory': 'rooms',
+    'Room': 'rooms',
+    'Reservation': 'rooms',
 }
 
 # Modeles sans lien direct vers l'hotel : on remonte par leur parent.
@@ -123,6 +134,9 @@ def _on_change(sender, instance, **kwargs):
     guest_hotel_topic = GUEST_HOTEL_TOPICS.get(sender.__name__)
     if guest_hotel_topic:
         broadcast_hotel_guests_event(establishment_id, guest_hotel_topic)
+    public_topic = PUBLIC_TOPICS.get(sender.__name__)
+    if public_topic:
+        broadcast_public_event(establishment_id, public_topic)
 
 
 def connect_realtime_signals():

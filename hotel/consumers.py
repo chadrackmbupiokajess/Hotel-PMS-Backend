@@ -17,11 +17,12 @@ import json
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 
-from .realtime import guest_group_name, hotel_group_name, hotel_guests_group_name
+from .realtime import guest_group_name, hotel_group_name, hotel_guests_group_name, public_group_name
 
 AUTH_TIMEOUT_SECONDS = 10
 CLOSE_UNAUTHORIZED = 4401
 CLOSE_AUTH_TIMEOUT = 4408
+CLOSE_NOT_FOUND = 4404
 
 
 class HotelConsumer(AsyncJsonWebsocketConsumer):
@@ -184,6 +185,64 @@ class GuestRoomConsumer(AsyncJsonWebsocketConsumer):
         if reservation.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
             return None
         return reservation.establishment_id, reservation.id
+
+    async def hotel_event(self, event):
+        await self.send_json({'type': 'event', 'topics': event.get('topics', [])})
+
+
+class PublicSiteConsumer(AsyncJsonWebsocketConsumer):
+    """Temps reel du site public de l'hotel : ws(s)://<serveur>/ws/public/<slug>/
+
+    Les visiteurs n'ont pas de compte : aucune authentification, mais seul le site d'un hotel
+    PUBLIE et non suspendu est accepte (sinon fermeture 4404, le navigateur n'insiste pas).
+    Comme partout, aucune donnee ne transite : seulement les sujets "site" (contenu, photos,
+    couleurs modifies par le Manager) et "rooms" (chambres libres), apres quoi la page relit
+    l'API publique /api/public/hotels/<slug>/ - celle que tout visiteur peut deja lire.
+    Les messages du visiteur sont ignores, sauf le ping.
+    """
+
+    async def connect(self):
+        self.slug = self.scope['url_route']['kwargs']['slug']
+        self.group_name = None
+        await self.accept()
+        establishment_id = await self._public_establishment_id()
+        if establishment_id is None:
+            await self.close(code=CLOSE_NOT_FOUND)
+            return
+        self.group_name = public_group_name(establishment_id)
+        await self.channel_layer.group_add(self.group_name, self.channel_name)
+        await self.send_json({'type': 'ready'})
+
+    async def disconnect(self, code):
+        if self.group_name:
+            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+
+    async def receive(self, text_data=None, bytes_data=None, **kwargs):
+        if text_data is None or len(text_data) > 200:
+            return
+        await super().receive(text_data=text_data, **kwargs)
+
+    @classmethod
+    async def decode_json(cls, text_data):
+        try:
+            return json.loads(text_data)
+        except ValueError:
+            return None
+
+    async def receive_json(self, content, **kwargs):
+        if isinstance(content, dict) and content.get('type') == 'ping':
+            await self.send_json({'type': 'pong'})
+
+    @database_sync_to_async
+    def _public_establishment_id(self):
+        from .models import Establishment
+
+        establishment = Establishment.objects.filter(slug=self.slug).only('id', 'is_public', 'subscription_status').first()
+        if establishment is None or not establishment.is_public:
+            return None
+        if establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+            return None
+        return establishment.id
 
     async def hotel_event(self, event):
         await self.send_json({'type': 'event', 'topics': event.get('topics', [])})

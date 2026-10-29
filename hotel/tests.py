@@ -2128,6 +2128,72 @@ class RealtimeWebSocketTests(TransactionTestCase):
 
         self.run_async(scenario)
 
+    def public_communicator(self, slug):
+        from channels.testing import WebsocketCommunicator
+
+        from hotel_pms.asgi import application
+
+        return WebsocketCommunicator(application, f'/ws/public/{slug}/', headers=[(b'origin', self.ORIGIN)])
+
+    def test_public_site_visitors_are_told_about_content_and_room_changes(self):
+        from channels.db import database_sync_to_async
+
+        Establishment.objects.filter(id__in=[self.hotel_a.id, self.hotel_b.id]).update(is_public=True)
+
+        def manager_saves_site():
+            editor = self.client.get(reverse('management_public_site'), HTTP_X_STAFF_TOKEN=self.token_a).json()
+            site = editor['site']
+            site['hero']['title'] = {'fr': 'Bienvenue en direct', 'en': ''}
+            response = self.client.patch(
+                reverse('management_public_site'),
+                data=json.dumps({'site': site}),
+                content_type='application/json',
+                HTTP_X_STAFF_TOKEN=self.token_a,
+            )
+            self.assertEqual(response.status_code, 200, response.content)
+
+        def create_room_and_category(hotel):
+            category = RoomCategory.objects.create(establishment=hotel, name='Standard', nightly_rate=50)
+            Room.objects.create(establishment=hotel, category=category, number='101')
+
+        async def scenario():
+            # Aucun compte : le visiteur est accepte des la connexion.
+            socket = self.public_communicator(self.slug_a)
+            connected, _ = await socket.connect()
+            self.assertTrue(connected)
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'ready'})
+
+            await database_sync_to_async(manager_saves_site)()
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['site']})
+
+            await database_sync_to_async(create_room_and_category)(self.hotel_a)
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['rooms']})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'event', 'topics': ['rooms']})
+
+            # Les changements d'un autre hotel ne sont jamais envoyes, ni les sujets internes.
+            await database_sync_to_async(create_room_and_category)(self.hotel_b)
+            await database_sync_to_async(MaintenanceTicket.objects.create)(establishment=self.hotel_a, title='Fuite 101')
+            self.assertTrue(await socket.receive_nothing(timeout=0.5))
+
+            await socket.send_json_to({'type': 'ping'})
+            self.assertEqual(await socket.receive_json_from(timeout=3), {'type': 'pong'})
+            await socket.disconnect()
+
+        self.run_async(scenario)
+
+    def test_public_socket_refuses_unpublished_or_unknown_hotel(self):
+        Establishment.objects.filter(id=self.hotel_b.id).update(is_public=False)
+
+        async def scenario():
+            for slug in [self.slug_b, 'hotel-inexistant']:
+                socket = self.public_communicator(slug)
+                await socket.connect()
+                message = await socket.receive_output(timeout=3)
+                self.assertEqual(message['type'], 'websocket.close', slug)
+                self.assertEqual(message.get('code'), 4404, slug)
+
+        self.run_async(scenario)
+
     def test_broadcast_never_breaks_a_request_when_the_channel_fails(self):
         from unittest import mock
 

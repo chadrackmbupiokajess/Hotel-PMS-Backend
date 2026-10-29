@@ -31,6 +31,11 @@ def hotel_guests_group_name(establishment_id):
     return f'guests-{establishment_id}'
 
 
+def public_group_name(establishment_id):
+    """Visiteurs du site public de l'hotel (sans compte) : seulement « site » et « rooms »."""
+    return f'public-{establishment_id}'
+
+
 def _broadcast(group_name, topics, log_label):
     topics = sorted({topic for topic in topics if topic})
     if not topics:
@@ -71,3 +76,11 @@ def broadcast_hotel_guests_event(establishment_id, *topics):
     if not establishment_id:
         return
     _broadcast(hotel_guests_group_name(establishment_id), topics, f'clients hotel {establishment_id}')
+
+
+def broadcast_public_event(establishment_id, *topics):
+    """Previent les visiteurs du site public : contenu modifie par le Manager ("site") ou
+    disponibilite des chambres changee ("rooms"). La page relit l'API publique habituelle."""
+    if not establishment_id:
+        return
+    _broadcast(public_group_name(establishment_id), topics, f'site public {establishment_id}')
