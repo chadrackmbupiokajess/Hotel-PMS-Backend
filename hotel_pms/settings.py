@@ -102,7 +102,7 @@ ASGI_APPLICATION = 'hotel_pms.asgi.application'
 # En production, definir par exemple : FRONTEND_ORIGINS=https://app.mondomaine.com
 FRONTEND_ORIGINS = [
     origin.strip().rstrip('/')
-    for origin in os.environ.get('FRONTEND_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',')
+    for origin in os.environ.get('FRONTEND_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000,https://digit-hotels.vercel.app').split(',')
     if origin.strip()
 ]
 # Formulaires proteges par CSRF (admin Django...) appeles depuis le frontend en ligne.
