@@ -21,20 +21,33 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
+# Mise en ligne (PythonAnywhere ou autre) : tout se regle par variables d'environnement, definies
+# par exemple en haut du fichier WSGI de PythonAnywhere. Sans elles (sur le PC), rien ne change :
+# cle de developpement, DEBUG actif, localhost seulement.
+def _env_list(name, default):
+    return [item.strip() for item in os.environ.get(name, default).split(',') if item.strip()]
+
+
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-x0&5gf(5o!rv^q5^r*f*h@wy73gjogba$%bno88oznx=2hrj7e'
+SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY') or 'django-insecure-x0&5gf(5o!rv^q5^r*f*h@wy73gjogba$%bno88oznx=2hrj7e'
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# En ligne : DJANGO_DEBUG=false
+DEBUG = os.environ.get('DJANGO_DEBUG', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
 
-ALLOWED_HOSTS = ['localhost', '127.0.0.1']
+# En ligne : DJANGO_ALLOWED_HOSTS=monnom.pythonanywhere.com
+ALLOWED_HOSTS = _env_list('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1')
 
 
 # Application definition
 
 # Temps reel (WebSocket) actif seulement si Channels et Daphne sont installes
 # (pip install -r requirements.txt). Sans eux, l'application fonctionne comme avant (AJAX seul).
-REALTIME_AVAILABLE = all(importlib.util.find_spec(module) is not None for module in ('channels', 'daphne'))
+# REALTIME=off (ex. PythonAnywhere, sans serveur WebSocket) : on ne charge pas Channels, meme installe ;
+# le frontend passe alors en AJAX seul (NEXT_PUBLIC_REALTIME=off cote Vercel).
+REALTIME_AVAILABLE = os.environ.get('REALTIME', 'on').strip().lower() != 'off' and all(
+    importlib.util.find_spec(module) is not None for module in ('channels', 'daphne')
+)
 
 INSTALLED_APPS = [
     'hotel',
@@ -92,6 +105,18 @@ FRONTEND_ORIGINS = [
     for origin in os.environ.get('FRONTEND_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',')
     if origin.strip()
 ]
+# Formulaires proteges par CSRF (admin Django...) appeles depuis le frontend en ligne.
+CSRF_TRUSTED_ORIGINS = [origin for origin in FRONTEND_ORIGINS if origin.startswith('https://')]
+
+if not DEBUG:
+    # En ligne (HTTPS) : frontend (Vercel) et API (PythonAnywhere) sont sur deux domaines differents.
+    # L'API s'authentifie par l'en-tete X-Staff-Token ; les cookies doivent quand meme pouvoir
+    # traverser les domaines (SameSite=None) et ne partir qu'en HTTPS.
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SESSION_COOKIE_SAMESITE = 'None'
+    CSRF_COOKIE_SAMESITE = 'None'
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
 # Canal du temps reel. Production : Redis obligatoire (plusieurs processus Daphne) via
 # REDIS_URL=redis://127.0.0.1:6379/0. Sans REDIS_URL (developpement, un seul processus) : memoire.
@@ -156,6 +181,8 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/4.2/howto/static-files/
 
 STATIC_URL = 'static/'
+# « python manage.py collectstatic » copie ici les fichiers de l'admin Django (a servir sous /static/).
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/4.2/ref/settings/#default-auto-field
