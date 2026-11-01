@@ -36,7 +36,7 @@ SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY') or 'django-insecure-x0&5gf(5o!r
 DEBUG = os.environ.get('DJANGO_DEBUG', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
 
 # En ligne : DJANGO_ALLOWED_HOSTS=monnom.pythonanywhere.com
-ALLOWED_HOSTS = _env_list('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1','hotelpms.pythonanywhere.com')
+ALLOWED_HOSTS = _env_list('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1,hotelpms.pythonanywhere.com')
 
 
 # Application definition
