@@ -314,7 +314,8 @@ def _reservation_nights(reservation):
 
 
 def _reservation_rate(reservation):
-    return reservation.negotiated_rate if reservation.negotiated_rate is not None else reservation.nightly_rate
+    rate = reservation.negotiated_rate if reservation.negotiated_rate is not None else reservation.nightly_rate
+    return max(Decimal(str(rate or 0)), Decimal('0'))
 
 
 def _room_has_overlap(room, arrival, departure, exclude_id=None):
@@ -336,7 +337,8 @@ def _refresh_expired_cards(reservation):
 
 def _folio_summary(reservation):
     nights = _reservation_nights(reservation)
-    accommodation = (_reservation_rate(reservation) * nights) - reservation.discount
+    # Une remise ne peut pas créer un crédit en dépassant le prix de l'hébergement.
+    accommodation = max(_money((_reservation_rate(reservation) * nights) - reservation.discount), Decimal('0'))
     charges = reservation.folio_charges.exclude(service=FolioCharge.Service.PAYMENT)
     charges = charges.exclude(service=FolioCharge.Service.REFUND)
     charges = charges.exclude(service=FolioCharge.Service.DEPOSIT)
@@ -358,9 +360,10 @@ def _folio_summary(reservation):
     service_total = _money(sum((in_stay_currency(charge) for charge in charges), Decimal('0')))
     payment_total = _money(sum((in_stay_currency(payment) for payment in payments), Decimal('0')))
     refund_total = _money(sum((in_stay_currency(refund) for refund in refunds), Decimal('0')))
-    subtotal = accommodation + service_total
-    tax_amount = subtotal * Decimal(str(reservation.establishment.tax_rate)) / Decimal('100')
-    gross_total = subtotal + tax_amount
+    subtotal = _money(accommodation + service_total)
+    tax_rate = max(Decimal(str(reservation.establishment.tax_rate or 0)), Decimal('0'))
+    tax_amount = _money(subtotal * tax_rate / Decimal('100'))
+    gross_total = _money(subtotal + tax_amount)
     deposit = _money(reservation.deposit)
     paid_total = deposit + payment_total - refund_total
     return {
@@ -373,7 +376,7 @@ def _folio_summary(reservation):
         'refund_total': float(refund_total),
         'gross_total': float(gross_total),
         'paid_total': float(paid_total),
-        'balance': float(gross_total - paid_total),
+        'balance': float(_money(gross_total - paid_total)),
     }
 
 
@@ -2825,6 +2828,13 @@ def reservation_collection(request):
     except (InvalidOperation, ValueError):
         return JsonResponse({'error': 'Tarif ou réduction invalide.'}, status=400)
 
+    nights = (departure - arrival).days
+    effective_rate = negotiated_rate if negotiated_rate is not None else room.category.nightly_rate
+    if discount < 0 or (negotiated_rate is not None and negotiated_rate < 0):
+        return JsonResponse({'error': 'Tarif et reduction doivent etre positifs ou nuls.'}, status=400)
+    if discount > effective_rate * nights:
+        return JsonResponse({'error': 'La reduction depasse le prix total de l hebergement.'}, status=400)
+
     guest = Guest.objects.create(
         establishment=current_staff.establishment,
         full_name=guest_name,
@@ -3063,6 +3073,11 @@ def reservation_detail(request, reservation_id):
         return JsonResponse({'error': 'Tarif ou réduction invalide.'}, status=400)
     if deposit < 0:
         return JsonResponse({'error': 'Acompte invalide.'}, status=400)
+    effective_rate = negotiated_rate if negotiated_rate is not None else (room.category.nightly_rate if room.id != reservation.room_id else reservation.nightly_rate)
+    if discount < 0 or (negotiated_rate is not None and negotiated_rate < 0):
+        return JsonResponse({'error': 'Tarif et reduction doivent etre positifs ou nuls.'}, status=400)
+    if discount > effective_rate * (departure - arrival).days:
+        return JsonResponse({'error': 'La reduction depasse le prix total de l hebergement.'}, status=400)
     previous_deposit = reservation.deposit
 
     reservation.guest.full_name = guest_name
@@ -3885,7 +3900,7 @@ def manager_period_finance(request):
         reservations = Reservation.objects.filter(id__in=reservation_ids).prefetch_related('folio_charges')
         for reservation in reservations:
             lines = sorted(reservation.folio_charges.all(), key=lambda line: (line.created_at, line.id))
-            accommodation = (_reservation_rate(reservation) * _reservation_nights(reservation)) - reservation.discount
+            accommodation = max(_money((_reservation_rate(reservation) * _reservation_nights(reservation)) - reservation.discount), Decimal('0'))
             billed = [['accommodation', max(_to_default(accommodation, reservation.currency), Decimal('0')) * tax_factor]]
             for line in lines:
                 if line.service in cash_folio_services:
@@ -4011,7 +4026,7 @@ def manager_period_finance(request):
             nights_in_range = (min(stay.departure_date, range_end) - max(stay.arrival_date, date_from)).days
             if nights_in_range <= 0:
                 continue
-            amount = max((_reservation_rate(stay) * nights) - stay.discount, Decimal('0'))
+            amount = max(_money((_reservation_rate(stay) * nights) - stay.discount), Decimal('0'))
             accommodation_sales += _to_default(amount * Decimal(min(nights_in_range, nights)) / Decimal(nights), stay.currency)
         totals['sales_by_service']['accommodation'] = float(_money(accommodation_sales))
         totals['room_charged_by_service'] = {key: float(_money(room_charged_by_service[key])) for key in pos_service_keys}
