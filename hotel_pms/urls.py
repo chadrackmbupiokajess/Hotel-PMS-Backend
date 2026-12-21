@@ -25,6 +25,7 @@ urlpatterns = [
     path('api/auth/login/', views.login_staff, name='login_staff'),
     path('api/auth/logout/', views.logout_staff, name='logout_staff'),
     path('api/auth/me/', views.current_staff_session, name='current_staff_session'),
+    path('api/auth/change-password/', views.change_staff_password, name='change_staff_password'),
     path('api/staff/', views.staff_collection, name='staff_collection'),
     path('api/rooms/', views.room_collection, name='room_collection'),
     path('api/rooms/categories/', views.room_category_collection, name='room_category_collection'),

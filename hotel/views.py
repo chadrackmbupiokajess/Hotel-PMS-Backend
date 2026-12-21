@@ -265,6 +265,7 @@ def _staff_payload(staff):
             'slug': staff.establishment.slug,
         },
         'is_active': staff.is_active,
+        'must_change_password': staff.must_change_password,
     }
 
 
@@ -1748,7 +1749,7 @@ def _management_summary(establishment):
     }
 
 
-def _current_staff(request):
+def _current_staff(request, allow_password_change=False):
     # request.user est deja correctement resolu ici, que la requete vienne d'un cookie de session
     # Django classique OU d'un jeton d'onglet X-Staff-Token (voir StaffTokenAuthMiddleware dans
     # hotel/middleware.py, qui substitue request.user AVANT que la vue ne s'execute) - aucune
@@ -1767,6 +1768,8 @@ def _current_staff(request):
     # voir _enforce_billing) perd l'acces a son espace de gestion.
     _enforce_billing(staff.establishment)
     if staff.establishment.subscription_status == Establishment.SubscriptionStatus.SUSPENDED:
+        return None
+    if staff.must_change_password and not allow_password_change:
         return None
     return staff
 
@@ -2000,10 +2003,39 @@ def current_staff_session(request):
     reprendre la session ouverte depuis la page de connexion commune "/" (ou apres un rechargement)
     sans redemander le mot de passe."""
     # _current_staff renvoie deja None pour un compte desactive ou un hotel suspendu.
-    staff = _current_staff(request)
+    staff = _current_staff(request, allow_password_change=True)
     if staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     return JsonResponse({'staff': _staff_payload(staff), 'billing_notice': _billing_notice(staff)})
+
+
+@csrf_exempt
+@require_http_methods(['POST'])
+def change_staff_password(request):
+    staff = _current_staff(request, allow_password_change=True)
+    if staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    data = _payload(request)
+    current_password = data.get('current_password') or ''
+    new_password = data.get('new_password') or ''
+    if not staff.user.check_password(current_password):
+        return JsonResponse({'error': 'Le mot de passe provisoire est incorrect.'}, status=400)
+    if len(new_password) < 8:
+        return JsonResponse({'error': 'Le nouveau mot de passe doit contenir au moins 8 caractères.'}, status=400)
+    if staff.user.check_password(new_password):
+        return JsonResponse({'error': 'Choisissez un mot de passe différent du mot de passe provisoire.'}, status=400)
+
+    staff.user.set_password(new_password)
+    staff.user.save(update_fields=['password'])
+    staff.must_change_password = False
+    staff.save(update_fields=['must_change_password'])
+    current_token = request.headers.get('X-Staff-Token')
+    if current_token:
+        StaffSessionToken.objects.filter(staff=staff).exclude(token=current_token).delete()
+    else:
+        StaffSessionToken.objects.filter(staff=staff).delete()
+    _write_audit(staff.establishment, staff.user, AuditLog.Action.UPDATE, 'StaffMember', 'Mot de passe provisoire remplacé par le Manager', staff.id, request=request)
+    return JsonResponse({'staff': _staff_payload(staff)})
 
 
 @csrf_exempt
@@ -7695,6 +7727,8 @@ def platform_reset_manager_password(request, slug, staff_id):
         return JsonResponse({'error': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=400)
     staff.user.set_password(password)
     staff.user.save(update_fields=['password'])
+    staff.must_change_password = True
+    staff.save(update_fields=['must_change_password'])
     # Le changement de mot de passe invalide deja les sessions Django (cookie) ; on supprime en plus
     # les jetons d'onglet X-Staff-Token du Manager.
     closed_sessions, _ = StaffSessionToken.objects.filter(staff=staff).delete()
