@@ -26,6 +26,7 @@ from .models import (
     Establishment,
     FolioCharge,
     Guest,
+    HotelExpense,
     GroupBooking,
     GuestRequest,
     HousekeepingLog,
@@ -363,8 +364,10 @@ def _folio_summary(reservation):
     refund_total = _money(sum((in_stay_currency(refund) for refund in refunds), Decimal('0')))
     subtotal = _money(accommodation + service_total)
     tax_rate = max(Decimal(str(reservation.establishment.tax_rate or 0)), Decimal('0'))
+    other_tax_rate = max(Decimal(str(reservation.establishment.other_tax_rate or 0)), Decimal('0'))
     tax_amount = _money(subtotal * tax_rate / Decimal('100'))
-    gross_total = _money(subtotal + tax_amount)
+    other_tax_amount = _money(subtotal * other_tax_rate / Decimal('100'))
+    gross_total = _money(subtotal + tax_amount + other_tax_amount)
     deposit = _money(reservation.deposit)
     paid_total = deposit + payment_total - refund_total
     return {
@@ -372,6 +375,7 @@ def _folio_summary(reservation):
         'accommodation_total': float(accommodation),
         'service_total': float(service_total),
         'tax_amount': float(tax_amount.quantize(Decimal('0.01'))),
+        'other_tax_amount': float(other_tax_amount),
         'deposit': float(deposit),
         'payment_total': float(payment_total),
         'refund_total': float(refund_total),
@@ -391,6 +395,17 @@ def _reservation_payload(reservation):
             'phone': reservation.guest.phone,
             'email': reservation.guest.email,
             'company': reservation.guest.company,
+            'sex': reservation.guest.sex,
+            'birth_date': reservation.guest.birth_date.isoformat() if reservation.guest.birth_date else None,
+            'birth_place': reservation.guest.birth_place,
+            'nationality': reservation.guest.nationality,
+            'profession': reservation.guest.profession,
+            'origin_address': reservation.guest.origin_address,
+            'planned_destination': reservation.guest.planned_destination,
+            'identity_type': reservation.guest.identity_type,
+            'identity_number': reservation.guest.identity_number,
+            'passport_number': reservation.guest.passport_number,
+            'fiscal_identifier': reservation.guest.fiscal_identifier,
         },
         'room': {
             'id': reservation.room.id,
@@ -399,6 +414,8 @@ def _reservation_payload(reservation):
         },
         'arrival_date': reservation.arrival_date.isoformat(),
         'departure_date': reservation.departure_date.isoformat(),
+        'guest_count': reservation.guest_count,
+        'notes': reservation.notes,
         'nights': _reservation_nights(reservation),
         'nightly_rate': float(reservation.nightly_rate),
         'negotiated_rate': float(reservation.negotiated_rate) if reservation.negotiated_rate is not None else None,
@@ -410,6 +427,7 @@ def _reservation_payload(reservation):
         'status': reservation.status,
         'status_label': reservation.get_status_display(),
         'guest_access_code': reservation.guest_access_code,
+        'invoice_number': reservation.invoice_number,
         'actual_departure_date': reservation.actual_departure_date.isoformat() if reservation.actual_departure_date else None,
         'no_show_at': reservation.no_show_at.isoformat() if reservation.no_show_at else None,
         'group_booking': {
@@ -1702,6 +1720,7 @@ def _management_summary(establishment):
     payment_total = _money(establishment.reservations.filter(folio_charges__service=FolioCharge.Service.PAYMENT).aggregate(total=Sum('folio_charges__amount'))['total'])
     gross_total = accommodation_total + pos_service_totals[PosOrder.Service.RESTAURANT] + pos_service_totals[PosOrder.Service.BAR] + pos_service_totals[PosOrder.Service.LAUNDRY]
     taxable_total = gross_total * Decimal(str(establishment.tax_rate)) / Decimal('100')
+    other_taxable_total = gross_total * Decimal(str(establishment.other_tax_rate or 0)) / Decimal('100')
     stock_products = establishment.stock_products.all()
     housekeeping_assignments = establishment.room_assignments.select_related('room', 'assigned_to', 'assigned_to__user')
     housekeeping_summary = {
@@ -1718,6 +1737,7 @@ def _management_summary(establishment):
             'payments': float(payment_total + deposit_total),
             'gross_revenue': float(gross_total),
             'tax_amount': float(taxable_total.quantize(Decimal('0.01'))),
+            'other_tax_amount': float(other_taxable_total.quantize(Decimal('0.01'))),
             'open_balance': float(active_balance),
             'total_balance': float(balance_total),
             'cash': _cash_summary(establishment),
@@ -2818,13 +2838,38 @@ def reservation_collection(request):
     guest_phone = (data.get('guest_phone') or '').strip()
     guest_email = (data.get('guest_email') or '').strip().lower()
     guest_company = (data.get('guest_company') or data.get('company') or '').strip()
+    guest_sex = (data.get('guest_sex') or '').strip()
+    guest_birth_date = (data.get('guest_birth_date') or '').strip()
+    guest_birth_place = (data.get('guest_birth_place') or '').strip()
+    guest_nationality = (data.get('guest_nationality') or '').strip()
+    guest_profession = (data.get('guest_profession') or '').strip()
+    guest_origin_address = (data.get('guest_origin_address') or '').strip()
+    guest_planned_destination = (data.get('guest_planned_destination') or '').strip()
+    guest_identity_type = (data.get('guest_identity_type') or '').strip()
+    guest_identity_number = (data.get('guest_identity_number') or '').strip()
+    guest_passport_number = (data.get('guest_passport_number') or '').strip()
+    guest_fiscal_identifier = (data.get('guest_fiscal_identifier') or '').strip()
     room_id = data.get('room_id')
     arrival_date = data.get('arrival_date')
     departure_date = data.get('departure_date')
+    try:
+        guest_count = int(data.get('guest_count') or 1)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Le nombre de personnes est invalide.'}, status=400)
+    notes = (data.get('notes') or '').strip()[:240]
+    if guest_count < 1 or guest_count > 20:
+        return JsonResponse({'error': 'Le nombre de personnes doit être compris entre 1 et 20.'}, status=400)
     deposit = data.get('deposit') or 0
     negotiated_rate = data.get('negotiated_rate')
     discount = data.get('discount') or 0
     source = data.get('source') or Reservation.ReservationSource.WALK_IN
+
+    if guest_sex and guest_sex not in Guest.Sex.values:
+        return JsonResponse({'error': 'Sexe invalide.'}, status=400)
+    try:
+        parsed_birth_date = date.fromisoformat(guest_birth_date) if guest_birth_date else None
+    except ValueError:
+        return JsonResponse({'error': 'Date de naissance invalide.'}, status=400)
 
     if not guest_name:
         return JsonResponse({'error': 'Le nom du client est obligatoire.'}, status=400)
@@ -2873,6 +2918,17 @@ def reservation_collection(request):
         phone=guest_phone,
         email=guest_email,
         company=guest_company,
+        sex=guest_sex,
+        birth_date=parsed_birth_date,
+        birth_place=guest_birth_place,
+        nationality=guest_nationality,
+        profession=guest_profession,
+        origin_address=guest_origin_address,
+        planned_destination=guest_planned_destination,
+        identity_type=guest_identity_type,
+        identity_number=guest_identity_number,
+        passport_number=guest_passport_number,
+        fiscal_identifier=guest_fiscal_identifier,
     )
     reservation = Reservation.objects.create(
         establishment=current_staff.establishment,
@@ -2880,6 +2936,8 @@ def reservation_collection(request):
         room=room,
         arrival_date=arrival,
         departure_date=departure,
+        guest_count=guest_count,
+        notes=notes,
         nightly_rate=room.category.nightly_rate,
         negotiated_rate=negotiated_rate,
         discount=discount,
@@ -3072,13 +3130,37 @@ def reservation_detail(request, reservation_id):
     guest_phone = (data.get('guest_phone') if data.get('guest_phone') is not None else reservation.guest.phone).strip()
     guest_email = (data.get('guest_email') if data.get('guest_email') is not None else reservation.guest.email).strip().lower()
     guest_company = (data.get('guest_company') if data.get('guest_company') is not None else data.get('company') if data.get('company') is not None else reservation.guest.company).strip()
+    guest_sex = (data.get('guest_sex') if data.get('guest_sex') is not None else reservation.guest.sex).strip()
+    guest_birth_date = data.get('guest_birth_date') if data.get('guest_birth_date') is not None else (reservation.guest.birth_date.isoformat() if reservation.guest.birth_date else '')
+    guest_birth_place = (data.get('guest_birth_place') if data.get('guest_birth_place') is not None else reservation.guest.birth_place).strip()
+    guest_nationality = (data.get('guest_nationality') if data.get('guest_nationality') is not None else reservation.guest.nationality).strip()
+    guest_profession = (data.get('guest_profession') if data.get('guest_profession') is not None else reservation.guest.profession).strip()
+    guest_origin_address = (data.get('guest_origin_address') if data.get('guest_origin_address') is not None else reservation.guest.origin_address).strip()
+    guest_planned_destination = (data.get('guest_planned_destination') if data.get('guest_planned_destination') is not None else reservation.guest.planned_destination).strip()
+    guest_identity_type = (data.get('guest_identity_type') if data.get('guest_identity_type') is not None else reservation.guest.identity_type).strip()
+    guest_identity_number = (data.get('guest_identity_number') if data.get('guest_identity_number') is not None else reservation.guest.identity_number).strip()
+    guest_passport_number = (data.get('guest_passport_number') if data.get('guest_passport_number') is not None else reservation.guest.passport_number).strip()
+    guest_fiscal_identifier = (data.get('guest_fiscal_identifier') if data.get('guest_fiscal_identifier') is not None else reservation.guest.fiscal_identifier).strip()
     arrival_date = data.get('arrival_date') or reservation.arrival_date.isoformat()
     departure_date = data.get('departure_date') or reservation.departure_date.isoformat()
+    try:
+        guest_count = int(data.get('guest_count') if data.get('guest_count') is not None else reservation.guest_count)
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Le nombre de personnes est invalide.'}, status=400)
+    notes = (data.get('notes') if data.get('notes') is not None else reservation.notes).strip()[:240]
+    if guest_count < 1 or guest_count > 20:
+        return JsonResponse({'error': 'Le nombre de personnes doit être compris entre 1 et 20.'}, status=400)
     room_id = data.get('room_id') or reservation.room.id
     negotiated_rate = data.get('negotiated_rate')
     discount = data.get('discount') if data.get('discount') is not None else reservation.discount
     deposit = data.get('deposit') if data.get('deposit') is not None else reservation.deposit
     source = data.get('source') or reservation.source
+    if guest_sex and guest_sex not in Guest.Sex.values:
+        return JsonResponse({'error': 'Sexe invalide.'}, status=400)
+    try:
+        parsed_birth_date = date.fromisoformat(guest_birth_date) if guest_birth_date else None
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Date de naissance invalide.'}, status=400)
     if source not in Reservation.ReservationSource.values:
         return JsonResponse({'error': 'Source de réservation invalide.'}, status=400)
 
@@ -3116,15 +3198,28 @@ def reservation_detail(request, reservation_id):
     reservation.guest.phone = guest_phone
     reservation.guest.email = guest_email
     reservation.guest.company = guest_company
-    reservation.guest.save(update_fields=['full_name', 'phone', 'email', 'company'])
+    reservation.guest.sex = guest_sex
+    reservation.guest.birth_date = parsed_birth_date
+    reservation.guest.birth_place = guest_birth_place
+    reservation.guest.nationality = guest_nationality
+    reservation.guest.profession = guest_profession
+    reservation.guest.origin_address = guest_origin_address
+    reservation.guest.planned_destination = guest_planned_destination
+    reservation.guest.identity_type = guest_identity_type
+    reservation.guest.identity_number = guest_identity_number
+    reservation.guest.passport_number = guest_passport_number
+    reservation.guest.fiscal_identifier = guest_fiscal_identifier
+    reservation.guest.save(update_fields=['full_name', 'phone', 'email', 'company', 'sex', 'birth_date', 'birth_place', 'nationality', 'profession', 'origin_address', 'planned_destination', 'identity_type', 'identity_number', 'passport_number', 'fiscal_identifier'])
     reservation.arrival_date = arrival
     reservation.departure_date = departure
+    reservation.guest_count = guest_count
+    reservation.notes = notes
     reservation.room = room
     reservation.negotiated_rate = negotiated_rate
     reservation.discount = discount
     reservation.deposit = deposit
     reservation.source = source
-    reservation.save(update_fields=['arrival_date', 'departure_date', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
+    reservation.save(update_fields=['arrival_date', 'departure_date', 'guest_count', 'notes', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
     # L'acompte modifie ici (champ direct sur la reservation) doit aussi apparaitre comme une
     # ecriture folio datee et attribuee, sinon il n'est jamais compte dans le "montant journalier"
     # du receptionniste ni dans l'historique de service (voir _folio_summary : le champ deposit
@@ -3206,10 +3301,12 @@ def reservation_status(request, reservation_id):
         if _folio_summary(reservation)['balance'] > 0 and current_staff.role != StaffMember.Role.MANAGER:
             return JsonResponse({'error': 'Le solde doit être encaissé avant le check-out.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CHECKED_OUT
+        if not reservation.invoice_number:
+            reservation.invoice_number = f"INV-{current_staff.establishment.slug[:8].upper()}-{timezone.localdate():%Y%m%d}-{reservation.id:06d}"
         reservation.room.status = Room.RoomStatus.CLEANING
         reservation.room.housekeeping_status = Room.HousekeepingStatus.DIRTY
         reservation.room.save(update_fields=['status', 'housekeeping_status'])
-        reservation.save(update_fields=['status'])
+        reservation.save(update_fields=['status', 'invoice_number'])
         reservation.key_cards.filter(status=KeyCard.CardStatus.ACTIVE).update(status=KeyCard.CardStatus.DISABLED)
         # Affectation automatique du nettoyage a une gouvernante libre (voir
         # _auto_assign_checkout_cleaning) : si toutes sont occupees, la chambre reste en
@@ -3870,7 +3967,7 @@ def manager_period_finance(request):
     cash_folio_services = [FolioCharge.Service.DEPOSIT, FolioCharge.Service.PAYMENT, FolioCharge.Service.REFUND]
 
     default_currency = (establishment.default_currency or 'USD').strip().upper()
-    tax_factor = Decimal('1') + (Decimal(str(establishment.tax_rate or 0)) / Decimal('100'))
+    tax_factor = Decimal('1') + ((Decimal(str(establishment.tax_rate or 0)) + Decimal(str(establishment.other_tax_rate or 0))) / Decimal('100'))
     service_keys = ('accommodation', 'restaurant', 'bar', 'laundry')
     pos_service_keys = ('restaurant', 'bar', 'laundry')
 
@@ -4261,9 +4358,14 @@ def management_dashboard(request):
             'cash_closures': [_cash_closure_payload(closure) for closure in cash_closures],
             'settings': {
                 'name': establishment.name,
+                'province': establishment.province,
+                'hotel_classification': establishment.hotel_classification,
+                'bed_capacity': establishment.bed_capacity,
+                'fiscal_identifier': establishment.fiscal_identifier,
                 'phone': establishment.phone,
                 'email': establishment.email,
                 'tax_rate': float(establishment.tax_rate),
+                'other_tax_rate': float(establishment.other_tax_rate),
                 'default_currency': establishment.default_currency,
                 'local_currency': establishment.local_currency,
                 'exchange_rate': float(establishment.exchange_rate),
@@ -4294,6 +4396,11 @@ def establishment_settings(request):
         if tax_rate < 0:
             return JsonResponse({'error': 'TVA invalide.'}, status=400)
         establishment.tax_rate = tax_rate
+    if 'other_tax_rate' in data:
+        other_tax_rate = _money(data.get('other_tax_rate'))
+        if other_tax_rate < 0:
+            return JsonResponse({'error': 'Autres taxes invalides.'}, status=400)
+        establishment.other_tax_rate = other_tax_rate
     if 'exchange_rate' in data:
         exchange_rate = _money(data.get('exchange_rate'))
         if exchange_rate <= 0:
@@ -4319,6 +4426,20 @@ def establishment_settings(request):
             if not name:
                 return JsonResponse({'error': "Le nom de l'hôtel est obligatoire."}, status=400)
             establishment.name = name[:160]
+        if 'province' in data:
+            establishment.province = (data.get('province') or '').strip()[:120]
+        if 'hotel_classification' in data:
+            establishment.hotel_classification = (data.get('hotel_classification') or '').strip()[:80]
+        if 'bed_capacity' in data:
+            try:
+                capacity = int(data.get('bed_capacity') or 0)
+            except (TypeError, ValueError):
+                return JsonResponse({'error': 'Capacite de lits invalide.'}, status=400)
+            if capacity < 0:
+                return JsonResponse({'error': 'Capacite de lits invalide.'}, status=400)
+            establishment.bed_capacity = capacity or None
+        if 'fiscal_identifier' in data:
+            establishment.fiscal_identifier = (data.get('fiscal_identifier') or '').strip()[:80]
         if 'phone' in data:
             establishment.phone = (data.get('phone') or '').strip()[:40]
         if 'email' in data:
@@ -4362,12 +4483,17 @@ def establishment_settings(request):
                 header[field] = value
             establishment.receipt_header = header
 
-    establishment.save(update_fields=['name', 'phone', 'email', 'tax_rate', 'exchange_rate', 'default_currency', 'local_currency', 'is_public', 'city', 'address', 'latitude', 'longitude', 'receipt_header'])
+    establishment.save(update_fields=['name', 'province', 'hotel_classification', 'bed_capacity', 'fiscal_identifier', 'phone', 'email', 'tax_rate', 'other_tax_rate', 'exchange_rate', 'default_currency', 'local_currency', 'is_public', 'city', 'address', 'latitude', 'longitude', 'receipt_header'])
     return JsonResponse({'settings': {
         'name': establishment.name,
+        'province': establishment.province,
+        'hotel_classification': establishment.hotel_classification,
+        'bed_capacity': establishment.bed_capacity,
+        'fiscal_identifier': establishment.fiscal_identifier,
         'phone': establishment.phone,
         'email': establishment.email,
         'tax_rate': float(establishment.tax_rate),
+        'other_tax_rate': float(establishment.other_tax_rate),
         'exchange_rate': float(establishment.exchange_rate),
         'default_currency': establishment.default_currency,
         'local_currency': establishment.local_currency,
@@ -5285,6 +5411,89 @@ def pos_cash_session_collection(request):
         opened_by=request.user,
     )
     return JsonResponse({'cash_session': _pos_cash_session_payload(session)}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(['GET', 'POST'])
+def expense_collection(request):
+    current_staff = _current_staff(request)
+    if current_staff is None:
+        return JsonResponse({'error': 'Connexion requise.'}, status=401)
+    if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
+        return JsonResponse({'error': 'Acces reserve au Manager ou au Comptable.'}, status=403)
+    establishment = current_staff.establishment
+
+    def payload(expense):
+        return {
+            'id': expense.id,
+            'expense_date': expense.expense_date.isoformat(),
+            'description': expense.description,
+            'category': expense.category,
+            'beneficiary': expense.beneficiary,
+            'quantity': float(expense.quantity),
+            'amount': float(expense.amount),
+            'currency': expense.currency,
+            'payment_method': expense.payment_method,
+            'payment_method_label': expense.get_payment_method_display(),
+            'receipt_reference': expense.receipt_reference,
+            'requested_by': expense.requested_by.get_full_name() or expense.requested_by.username if expense.requested_by else '',
+            'paid_by': expense.paid_by.get_full_name() or expense.paid_by.username if expense.paid_by else '',
+            'authorized_by': expense.authorized_by.get_full_name() or expense.authorized_by.username if expense.authorized_by else '',
+            'created_at': expense.created_at.isoformat(),
+        }
+
+    if request.method == 'GET':
+        expenses = establishment.expenses.select_related('requested_by', 'paid_by', 'authorized_by')
+        date_from = request.GET.get('from')
+        date_to = request.GET.get('to')
+        if date_from:
+            try:
+                expenses = expenses.filter(expense_date__gte=date.fromisoformat(date_from))
+            except ValueError:
+                return JsonResponse({'error': 'Date de debut invalide.'}, status=400)
+        if date_to:
+            try:
+                expenses = expenses.filter(expense_date__lte=date.fromisoformat(date_to))
+            except ValueError:
+                return JsonResponse({'error': 'Date de fin invalide.'}, status=400)
+        return JsonResponse({'expenses': [payload(expense) for expense in expenses]})
+
+    data = _payload(request)
+    try:
+        expense_date = date.fromisoformat(data.get('expense_date') or '')
+        amount = _money(data.get('amount'))
+        quantity = Decimal(str(data.get('quantity') or 1)).quantize(Decimal('0.01'))
+    except (TypeError, ValueError, InvalidOperation):
+        return JsonResponse({'error': 'Date, quantite ou montant invalide.'}, status=400)
+    description = (data.get('description') or '').strip()
+    category = (data.get('category') or '').strip()
+    currency = (data.get('currency') or establishment.default_currency).strip().upper()
+    payment_method = data.get('payment_method') or HotelExpense.PaymentMethod.CASH
+    if not description or not category:
+        return JsonResponse({'error': 'Designation et categorie sont obligatoires.'}, status=400)
+    if amount <= 0 or quantity <= 0:
+        return JsonResponse({'error': 'Le montant et la quantite doivent etre positifs.'}, status=400)
+    if len(currency) != 3:
+        return JsonResponse({'error': 'Devise invalide.'}, status=400)
+    if payment_method not in HotelExpense.PaymentMethod.values:
+        return JsonResponse({'error': 'Moyen de paiement invalide.'}, status=400)
+    expense = HotelExpense.objects.create(
+        establishment=establishment,
+        expense_date=expense_date,
+        description=description[:180],
+        category=category[:80],
+        beneficiary=(data.get('beneficiary') or '').strip()[:160],
+        quantity=quantity,
+        amount=amount,
+        currency=currency,
+        payment_method=payment_method,
+        receipt_reference=(data.get('receipt_reference') or '').strip()[:120],
+        requested_by=request.user,
+        paid_by=request.user,
+        authorized_by=request.user if current_staff.role == StaffMember.Role.MANAGER else None,
+    )
+    _write_audit(establishment, request.user, AuditLog.Action.CREATE, 'HotelExpense', f'Depense enregistree: {expense.description} - {expense.amount} {expense.currency}', expense.id, request=request)
+    return JsonResponse({'expense': payload(expense)}, status=201)
 
 
 @csrf_exempt

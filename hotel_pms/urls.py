@@ -64,6 +64,7 @@ urlpatterns = [
     path('api/management/purchase-requests/', views.purchase_request_collection, name='purchase_request_collection'),
     path('api/purchases/', views.purchase_collection, name='purchase_collection'),
     path('api/finance/closures/', views.cash_closure_collection, name='cash_closure_collection'),
+    path('api/finance/expenses/', views.expense_collection, name='expense_collection'),
     path('api/pos/orders/', views.pos_order_collection, name='pos_order_collection'),
     path('api/pos/orders/<int:order_id>/', views.pos_order_detail, name='pos_order_detail'),
     path('api/kitchen/tickets/', views.kitchen_ticket_collection, name='kitchen_ticket_collection'),

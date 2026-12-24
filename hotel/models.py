@@ -11,7 +11,11 @@ class Establishment(models.Model):
     name = models.CharField(max_length=160)
     slug = models.SlugField(max_length=180, unique=True)
     city = models.CharField(max_length=120, blank=True)
+    province = models.CharField(max_length=120, blank=True)
     address = models.CharField(max_length=240, blank=True)
+    hotel_classification = models.CharField(max_length=80, blank=True)
+    bed_capacity = models.PositiveIntegerField(null=True, blank=True)
+    fiscal_identifier = models.CharField(max_length=80, blank=True)
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     phone = models.CharField(max_length=40, blank=True)
@@ -21,6 +25,7 @@ class Establishment(models.Model):
     local_currency = models.CharField(max_length=3, default='CDF')
     exchange_rate = models.DecimalField(max_digits=12, decimal_places=2, default=2800)
     tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=16)
+    other_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=0)
     subscription_status = models.CharField(
         max_length=20,
         choices=SubscriptionStatus.choices,
@@ -131,6 +136,12 @@ class Room(models.Model):
 
 
 class Guest(models.Model):
+    class Sex(models.TextChoices):
+        FEMALE = 'female', 'Femme'
+        MALE = 'male', 'Homme'
+        OTHER = 'other', 'Autre'
+        UNSPECIFIED = 'unspecified', 'Non précisé'
+
     establishment = models.ForeignKey(
         Establishment,
         on_delete=models.CASCADE,
@@ -140,6 +151,17 @@ class Guest(models.Model):
     phone = models.CharField(max_length=40, blank=True)
     email = models.EmailField(blank=True)
     company = models.CharField(max_length=160, blank=True)
+    sex = models.CharField(max_length=16, choices=Sex.choices, blank=True)
+    birth_date = models.DateField(null=True, blank=True)
+    birth_place = models.CharField(max_length=160, blank=True)
+    nationality = models.CharField(max_length=80, blank=True)
+    profession = models.CharField(max_length=120, blank=True)
+    origin_address = models.CharField(max_length=240, blank=True)
+    planned_destination = models.CharField(max_length=240, blank=True)
+    identity_type = models.CharField(max_length=40, blank=True)
+    identity_number = models.CharField(max_length=100, blank=True)
+    passport_number = models.CharField(max_length=100, blank=True)
+    fiscal_identifier = models.CharField(max_length=80, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -225,6 +247,8 @@ class Reservation(models.Model):
     room = models.ForeignKey(Room, on_delete=models.PROTECT, related_name='reservations')
     arrival_date = models.DateField()
     departure_date = models.DateField()
+    guest_count = models.PositiveSmallIntegerField(default=1)
+    notes = models.CharField(max_length=240, blank=True)
     nightly_rate = models.DecimalField(max_digits=10, decimal_places=2)
     negotiated_rate = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     discount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
@@ -244,6 +268,7 @@ class Reservation(models.Model):
         default=ReservationStatus.PENDING,
     )
     guest_access_code = models.CharField(max_length=12, blank=True, db_index=True)
+    invoice_number = models.CharField(max_length=40, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -674,6 +699,36 @@ class CashClosure(models.Model):
 
     def __str__(self):
         return f'{self.establishment.name} - {self.period_label}'
+
+
+class HotelExpense(models.Model):
+    class PaymentMethod(models.TextChoices):
+        CASH = 'cash', 'Especes'
+        CARD = 'card', 'Carte'
+        MOBILE_MONEY = 'mobile_money', 'Mobile Money'
+        BANK_TRANSFER = 'bank_transfer', 'Virement bancaire'
+        OTHER = 'other', 'Autre'
+
+    establishment = models.ForeignKey(Establishment, on_delete=models.CASCADE, related_name='expenses')
+    expense_date = models.DateField()
+    description = models.CharField(max_length=180)
+    category = models.CharField(max_length=80)
+    beneficiary = models.CharField(max_length=160, blank=True)
+    quantity = models.DecimalField(max_digits=10, decimal_places=2, default=1)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    currency = models.CharField(max_length=3, default='USD')
+    payment_method = models.CharField(max_length=24, choices=PaymentMethod.choices, default=PaymentMethod.CASH)
+    receipt_reference = models.CharField(max_length=120, blank=True)
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='hotel_expenses_requested')
+    paid_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='hotel_expenses_paid')
+    authorized_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='hotel_expenses_authorized')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('-expense_date', '-id')
+
+    def __str__(self):
+        return f'{self.establishment.name} - {self.description} - {self.amount} {self.currency}'
 
 
 class MaintenanceTicket(models.Model):
