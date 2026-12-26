@@ -401,10 +401,18 @@ def _reservation_payload(reservation):
             'nationality': reservation.guest.nationality,
             'profession': reservation.guest.profession,
             'origin_address': reservation.guest.origin_address,
+            'origin_country': reservation.guest.origin_country,
+            'origin_city': reservation.guest.origin_city,
+            'residence_address': reservation.guest.residence_address,
             'planned_destination': reservation.guest.planned_destination,
             'identity_type': reservation.guest.identity_type,
             'identity_number': reservation.guest.identity_number,
             'passport_number': reservation.guest.passport_number,
+            'identity_issuing_country': reservation.guest.identity_issuing_country,
+            'identity_expiry_date': reservation.guest.identity_expiry_date.isoformat() if reservation.guest.identity_expiry_date else None,
+            'emergency_contact_name': reservation.guest.emergency_contact_name,
+            'emergency_contact_phone': reservation.guest.emergency_contact_phone,
+            'emergency_contact_relationship': reservation.guest.emergency_contact_relationship,
             'fiscal_identifier': reservation.guest.fiscal_identifier,
         },
         'room': {
@@ -416,6 +424,9 @@ def _reservation_payload(reservation):
         'expected_arrival_time': reservation.expected_arrival_time.strftime('%H:%M') if reservation.expected_arrival_time else '',
         'departure_date': reservation.departure_date.isoformat(),
         'guest_count': reservation.guest_count,
+        'adult_count': reservation.adult_count,
+        'child_count': reservation.child_count,
+        'stay_purpose': reservation.stay_purpose,
         'notes': reservation.notes,
         'vat_enabled': reservation.vat_enabled,
         'nights': _reservation_nights(reservation),
@@ -431,6 +442,8 @@ def _reservation_payload(reservation):
         'guest_access_code': reservation.guest_access_code,
         'invoice_number': reservation.invoice_number,
         'actual_departure_date': reservation.actual_departure_date.isoformat() if reservation.actual_departure_date else None,
+        'police_registered_at': reservation.police_registered_at.isoformat() if reservation.police_registered_at else None,
+        'police_registered_by': reservation.police_registered_by,
         'no_show_at': reservation.no_show_at.isoformat() if reservation.no_show_at else None,
         'group_booking': {
             'id': reservation.group_booking_id,
@@ -2846,10 +2859,18 @@ def reservation_collection(request):
     guest_nationality = (data.get('guest_nationality') or '').strip()
     guest_profession = (data.get('guest_profession') or '').strip()
     guest_origin_address = (data.get('guest_origin_address') or '').strip()
+    guest_origin_country = (data.get('guest_origin_country') or '').strip()
+    guest_origin_city = (data.get('guest_origin_city') or '').strip()
+    guest_residence_address = (data.get('guest_residence_address') or '').strip()
     guest_planned_destination = (data.get('guest_planned_destination') or '').strip()
     guest_identity_type = (data.get('guest_identity_type') or '').strip()
     guest_identity_number = (data.get('guest_identity_number') or '').strip()
     guest_passport_number = (data.get('guest_passport_number') or '').strip()
+    guest_identity_issuing_country = (data.get('guest_identity_issuing_country') or '').strip()
+    guest_identity_expiry_date = (data.get('guest_identity_expiry_date') or '').strip()
+    guest_emergency_contact_name = (data.get('guest_emergency_contact_name') or '').strip()
+    guest_emergency_contact_phone = (data.get('guest_emergency_contact_phone') or '').strip()
+    guest_emergency_contact_relationship = (data.get('guest_emergency_contact_relationship') or '').strip()
     guest_fiscal_identifier = (data.get('guest_fiscal_identifier') or '').strip()
     room_id = data.get('room_id')
     arrival_date = data.get('arrival_date')
@@ -2857,12 +2878,16 @@ def reservation_collection(request):
     departure_date = data.get('departure_date')
     try:
         guest_count = int(data.get('guest_count') or 1)
+        adult_count = int(data.get('adult_count') if data.get('adult_count') is not None else guest_count)
+        child_count = int(data.get('child_count') or 0)
     except (TypeError, ValueError):
-        return JsonResponse({'error': 'Le nombre de personnes est invalide.'}, status=400)
+        return JsonResponse({'error': 'Le nombre d adultes ou d enfants est invalide.'}, status=400)
+    stay_purpose = (data.get('stay_purpose') or '').strip()[:160]
     notes = (data.get('notes') or '').strip()[:240]
     vat_enabled = data.get('vat_enabled', True) is not False
-    if guest_count < 1 or guest_count > 20:
-        return JsonResponse({'error': 'Le nombre de personnes doit être compris entre 1 et 20.'}, status=400)
+    if adult_count < 1 or child_count < 0 or adult_count + child_count > 20:
+        return JsonResponse({'error': 'Il faut au moins un adulte et 20 personnes au maximum.'}, status=400)
+    guest_count = adult_count + child_count
     deposit = data.get('deposit') or 0
     negotiated_rate = data.get('negotiated_rate')
     discount = data.get('discount') or 0
@@ -2874,6 +2899,10 @@ def reservation_collection(request):
         parsed_birth_date = date.fromisoformat(guest_birth_date) if guest_birth_date else None
     except ValueError:
         return JsonResponse({'error': 'Date de naissance invalide.'}, status=400)
+    try:
+        parsed_identity_expiry_date = date.fromisoformat(guest_identity_expiry_date) if guest_identity_expiry_date else None
+    except ValueError:
+        return JsonResponse({'error': 'Date d expiration du document invalide.'}, status=400)
 
     if not guest_name:
         return JsonResponse({'error': 'Le nom du client est obligatoire.'}, status=400)
@@ -2932,10 +2961,18 @@ def reservation_collection(request):
         nationality=guest_nationality,
         profession=guest_profession,
         origin_address=guest_origin_address,
+        origin_country=guest_origin_country,
+        origin_city=guest_origin_city,
+        residence_address=guest_residence_address,
         planned_destination=guest_planned_destination,
         identity_type=guest_identity_type,
         identity_number=guest_identity_number,
         passport_number=guest_passport_number,
+        identity_issuing_country=guest_identity_issuing_country,
+        identity_expiry_date=parsed_identity_expiry_date,
+        emergency_contact_name=guest_emergency_contact_name,
+        emergency_contact_phone=guest_emergency_contact_phone,
+        emergency_contact_relationship=guest_emergency_contact_relationship,
         fiscal_identifier=guest_fiscal_identifier,
     )
     reservation = Reservation.objects.create(
@@ -2946,6 +2983,9 @@ def reservation_collection(request):
         expected_arrival_time=parsed_expected_arrival_time,
         departure_date=departure,
         guest_count=guest_count,
+        adult_count=adult_count,
+        child_count=child_count,
+        stay_purpose=stay_purpose,
         notes=notes,
         vat_enabled=vat_enabled,
         nightly_rate=room.category.nightly_rate,
@@ -3146,22 +3186,34 @@ def reservation_detail(request, reservation_id):
     guest_nationality = (data.get('guest_nationality') if data.get('guest_nationality') is not None else reservation.guest.nationality).strip()
     guest_profession = (data.get('guest_profession') if data.get('guest_profession') is not None else reservation.guest.profession).strip()
     guest_origin_address = (data.get('guest_origin_address') if data.get('guest_origin_address') is not None else reservation.guest.origin_address).strip()
+    guest_origin_country = (data.get('guest_origin_country') if data.get('guest_origin_country') is not None else reservation.guest.origin_country).strip()
+    guest_origin_city = (data.get('guest_origin_city') if data.get('guest_origin_city') is not None else reservation.guest.origin_city).strip()
+    guest_residence_address = (data.get('guest_residence_address') if data.get('guest_residence_address') is not None else reservation.guest.residence_address).strip()
     guest_planned_destination = (data.get('guest_planned_destination') if data.get('guest_planned_destination') is not None else reservation.guest.planned_destination).strip()
     guest_identity_type = (data.get('guest_identity_type') if data.get('guest_identity_type') is not None else reservation.guest.identity_type).strip()
     guest_identity_number = (data.get('guest_identity_number') if data.get('guest_identity_number') is not None else reservation.guest.identity_number).strip()
     guest_passport_number = (data.get('guest_passport_number') if data.get('guest_passport_number') is not None else reservation.guest.passport_number).strip()
+    guest_identity_issuing_country = (data.get('guest_identity_issuing_country') if data.get('guest_identity_issuing_country') is not None else reservation.guest.identity_issuing_country).strip()
+    guest_identity_expiry_date = data.get('guest_identity_expiry_date') if data.get('guest_identity_expiry_date') is not None else (reservation.guest.identity_expiry_date.isoformat() if reservation.guest.identity_expiry_date else '')
+    guest_emergency_contact_name = (data.get('guest_emergency_contact_name') if data.get('guest_emergency_contact_name') is not None else reservation.guest.emergency_contact_name).strip()
+    guest_emergency_contact_phone = (data.get('guest_emergency_contact_phone') if data.get('guest_emergency_contact_phone') is not None else reservation.guest.emergency_contact_phone).strip()
+    guest_emergency_contact_relationship = (data.get('guest_emergency_contact_relationship') if data.get('guest_emergency_contact_relationship') is not None else reservation.guest.emergency_contact_relationship).strip()
     guest_fiscal_identifier = (data.get('guest_fiscal_identifier') if data.get('guest_fiscal_identifier') is not None else reservation.guest.fiscal_identifier).strip()
     arrival_date = data.get('arrival_date') or reservation.arrival_date.isoformat()
     expected_arrival_time = data.get('expected_arrival_time') if data.get('expected_arrival_time') is not None else (reservation.expected_arrival_time.strftime('%H:%M') if reservation.expected_arrival_time else '')
     departure_date = data.get('departure_date') or reservation.departure_date.isoformat()
     try:
         guest_count = int(data.get('guest_count') if data.get('guest_count') is not None else reservation.guest_count)
+        adult_count = int(data.get('adult_count') if data.get('adult_count') is not None else reservation.adult_count)
+        child_count = int(data.get('child_count') if data.get('child_count') is not None else reservation.child_count)
     except (TypeError, ValueError):
-        return JsonResponse({'error': 'Le nombre de personnes est invalide.'}, status=400)
+        return JsonResponse({'error': 'Le nombre d adultes ou d enfants est invalide.'}, status=400)
+    stay_purpose = (data.get('stay_purpose') if data.get('stay_purpose') is not None else reservation.stay_purpose).strip()[:160]
     notes = (data.get('notes') if data.get('notes') is not None else reservation.notes).strip()[:240]
     vat_enabled = data.get('vat_enabled') if isinstance(data.get('vat_enabled'), bool) else reservation.vat_enabled
-    if guest_count < 1 or guest_count > 20:
-        return JsonResponse({'error': 'Le nombre de personnes doit être compris entre 1 et 20.'}, status=400)
+    if adult_count < 1 or child_count < 0 or adult_count + child_count > 20:
+        return JsonResponse({'error': 'Il faut au moins un adulte et 20 personnes au maximum.'}, status=400)
+    guest_count = adult_count + child_count
     room_id = data.get('room_id') or reservation.room.id
     negotiated_rate = data.get('negotiated_rate')
     discount = data.get('discount') if data.get('discount') is not None else reservation.discount
@@ -3173,6 +3225,10 @@ def reservation_detail(request, reservation_id):
         parsed_birth_date = date.fromisoformat(guest_birth_date) if guest_birth_date else None
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Date de naissance invalide.'}, status=400)
+    try:
+        parsed_identity_expiry_date = date.fromisoformat(guest_identity_expiry_date) if guest_identity_expiry_date else None
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Date d expiration du document invalide.'}, status=400)
     if source not in Reservation.ReservationSource.values:
         return JsonResponse({'error': 'Source de réservation invalide.'}, status=400)
 
@@ -3220,16 +3276,27 @@ def reservation_detail(request, reservation_id):
     reservation.guest.nationality = guest_nationality
     reservation.guest.profession = guest_profession
     reservation.guest.origin_address = guest_origin_address
+    reservation.guest.origin_country = guest_origin_country
+    reservation.guest.origin_city = guest_origin_city
+    reservation.guest.residence_address = guest_residence_address
     reservation.guest.planned_destination = guest_planned_destination
     reservation.guest.identity_type = guest_identity_type
     reservation.guest.identity_number = guest_identity_number
     reservation.guest.passport_number = guest_passport_number
+    reservation.guest.identity_issuing_country = guest_identity_issuing_country
+    reservation.guest.identity_expiry_date = parsed_identity_expiry_date
+    reservation.guest.emergency_contact_name = guest_emergency_contact_name
+    reservation.guest.emergency_contact_phone = guest_emergency_contact_phone
+    reservation.guest.emergency_contact_relationship = guest_emergency_contact_relationship
     reservation.guest.fiscal_identifier = guest_fiscal_identifier
-    reservation.guest.save(update_fields=['full_name', 'phone', 'email', 'company', 'sex', 'birth_date', 'birth_place', 'nationality', 'profession', 'origin_address', 'planned_destination', 'identity_type', 'identity_number', 'passport_number', 'fiscal_identifier'])
+    reservation.guest.save(update_fields=['full_name', 'phone', 'email', 'company', 'sex', 'birth_date', 'birth_place', 'nationality', 'profession', 'origin_address', 'origin_country', 'origin_city', 'residence_address', 'planned_destination', 'identity_type', 'identity_number', 'passport_number', 'identity_issuing_country', 'identity_expiry_date', 'emergency_contact_name', 'emergency_contact_phone', 'emergency_contact_relationship', 'fiscal_identifier'])
     reservation.arrival_date = arrival
     reservation.expected_arrival_time = parsed_expected_arrival_time
     reservation.departure_date = departure
     reservation.guest_count = guest_count
+    reservation.adult_count = adult_count
+    reservation.child_count = child_count
+    reservation.stay_purpose = stay_purpose
     reservation.notes = notes
     reservation.vat_enabled = vat_enabled
     reservation.room = room
@@ -3237,7 +3304,7 @@ def reservation_detail(request, reservation_id):
     reservation.discount = discount
     reservation.deposit = deposit
     reservation.source = source
-    reservation.save(update_fields=['arrival_date', 'expected_arrival_time', 'departure_date', 'guest_count', 'notes', 'vat_enabled', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
+    reservation.save(update_fields=['arrival_date', 'expected_arrival_time', 'departure_date', 'guest_count', 'adult_count', 'child_count', 'stay_purpose', 'notes', 'vat_enabled', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
     # L'acompte modifie ici (champ direct sur la reservation) doit aussi apparaitre comme une
     # ecriture folio datee et attribuee, sinon il n'est jamais compte dans le "montant journalier"
     # du receptionniste ni dans l'historique de service (voir _folio_summary : le champ deposit
@@ -3305,12 +3372,15 @@ def reservation_status(request, reservation_id):
         if reservation.room.status != Room.RoomStatus.AVAILABLE:
             return JsonResponse({'error': 'La chambre n est pas disponible.'}, status=409)
         reservation.status = Reservation.ReservationStatus.CHECKED_IN
+        if not reservation.police_registered_at:
+            reservation.police_registered_at = timezone.now()
+            reservation.police_registered_by = request.user.get_full_name() or request.user.username
         if not reservation.guest_access_code:
             reservation.guest_access_code = _generate_guest_access_code(current_staff.establishment)
         reservation.room.status = Room.RoomStatus.OCCUPIED
         reservation.room.housekeeping_status = Room.HousekeepingStatus.INSPECTED
         reservation.room.save(update_fields=['status', 'housekeeping_status'])
-        reservation.save(update_fields=['status', 'guest_access_code'])
+        reservation.save(update_fields=['status', 'guest_access_code', 'police_registered_at', 'police_registered_by'])
         return JsonResponse({'reservation': _reservation_payload(reservation), 'room_stats': _room_stats(current_staff.establishment)})
 
     if action == 'check_out':
