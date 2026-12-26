@@ -389,6 +389,7 @@ def _reservation_payload(reservation):
     _refresh_expired_cards(reservation)
     return {
         'id': reservation.id,
+        'created_at': reservation.created_at.isoformat(),
         'guest': {
             'id': reservation.guest.id,
             'name': reservation.guest.full_name,
@@ -3977,7 +3978,7 @@ def daily_orders_report(request):
         if 'Cuisine' not in modules:
             return JsonResponse({'error': 'Accès réservé à la Cuisine ou à la Direction.'}, status=403)
     elif scope == 'pos':
-        if 'POS' not in modules:
+        if 'POS' not in modules and 'Rapports' not in modules:
             return JsonResponse({'error': 'Accès réservé au Serveur / Barman ou à la Direction.'}, status=403)
     else:
         return JsonResponse({'error': 'Paramètre scope invalide (pos ou kitchen).'}, status=400)
@@ -4595,13 +4596,25 @@ def establishment_settings(request):
 
 
 @csrf_exempt
-@require_http_methods(['POST'])
+@require_http_methods(['GET', 'POST'])
 def cash_closure_collection(request):
     current_staff = _current_staff(request)
     if current_staff is None:
         return JsonResponse({'error': 'Connexion requise.'}, status=401)
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
         return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
+
+    if request.method == 'GET':
+        closures = current_staff.establishment.cash_closures.select_related('validated_by')
+        report_date = request.GET.get('date')
+        if report_date:
+            try:
+                selected_date = date.fromisoformat(report_date)
+            except ValueError:
+                return JsonResponse({'error': 'Date invalide (format attendu: AAAA-MM-JJ).'}, status=400)
+            closures = closures.filter(created_at__date=selected_date)
+        closures = closures.order_by('created_at', 'id')
+        return JsonResponse({'closures': [_cash_closure_payload(closure) for closure in closures]})
 
     data = _payload(request)
     period_label = (data.get('period_label') or timezone.localdate().isoformat()).strip()
@@ -6191,7 +6204,24 @@ def audit_log_collection(request):
     if current_staff.role not in {StaffMember.Role.MANAGER, StaffMember.Role.ACCOUNTANT}:
         return JsonResponse({'error': 'Accès réservé au Manager / Directeur ou au Comptable.'}, status=403)
 
-    logs = current_staff.establishment.audit_logs.select_related('user')[:80]
+    logs = current_staff.establishment.audit_logs.select_related('user')
+    report_date = request.GET.get('date')
+    object_type = request.GET.get('object_type')
+    summary_query = request.GET.get('summary')
+    if report_date:
+        try:
+            selected_date = datetime.strptime(report_date, '%Y-%m-%d').date()
+        except ValueError:
+            return JsonResponse({'error': 'Date invalide (format attendu: AAAA-MM-JJ).'}, status=400)
+        logs = logs.filter(created_at__date=selected_date)
+    if object_type:
+        logs = logs.filter(object_type=object_type)
+    if summary_query:
+        logs = logs.filter(summary__icontains=summary_query)
+    if not report_date and not object_type and not summary_query:
+        logs = logs[:80]
+    else:
+        logs = logs.order_by('created_at', 'id')
     return JsonResponse({'logs': [_audit_payload(log) for log in logs]})
 
 
