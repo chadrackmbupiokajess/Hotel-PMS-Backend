@@ -363,7 +363,7 @@ def _folio_summary(reservation):
     payment_total = _money(sum((in_stay_currency(payment) for payment in payments), Decimal('0')))
     refund_total = _money(sum((in_stay_currency(refund) for refund in refunds), Decimal('0')))
     subtotal = _money(accommodation + service_total)
-    tax_rate = max(Decimal(str(reservation.establishment.tax_rate or 0)), Decimal('0'))
+    tax_rate = max(Decimal(str(reservation.establishment.tax_rate or 0)), Decimal('0')) if reservation.vat_enabled else Decimal('0')
     other_tax_rate = max(Decimal(str(reservation.establishment.other_tax_rate or 0)), Decimal('0'))
     tax_amount = _money(subtotal * tax_rate / Decimal('100'))
     other_tax_amount = _money(subtotal * other_tax_rate / Decimal('100'))
@@ -413,9 +413,11 @@ def _reservation_payload(reservation):
             'category': reservation.room.category.name,
         },
         'arrival_date': reservation.arrival_date.isoformat(),
+        'expected_arrival_time': reservation.expected_arrival_time.strftime('%H:%M') if reservation.expected_arrival_time else '',
         'departure_date': reservation.departure_date.isoformat(),
         'guest_count': reservation.guest_count,
         'notes': reservation.notes,
+        'vat_enabled': reservation.vat_enabled,
         'nights': _reservation_nights(reservation),
         'nightly_rate': float(reservation.nightly_rate),
         'negotiated_rate': float(reservation.negotiated_rate) if reservation.negotiated_rate is not None else None,
@@ -2851,12 +2853,14 @@ def reservation_collection(request):
     guest_fiscal_identifier = (data.get('guest_fiscal_identifier') or '').strip()
     room_id = data.get('room_id')
     arrival_date = data.get('arrival_date')
+    expected_arrival_time = (data.get('expected_arrival_time') or '').strip()
     departure_date = data.get('departure_date')
     try:
         guest_count = int(data.get('guest_count') or 1)
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Le nombre de personnes est invalide.'}, status=400)
     notes = (data.get('notes') or '').strip()[:240]
+    vat_enabled = data.get('vat_enabled', True) is not False
     if guest_count < 1 or guest_count > 20:
         return JsonResponse({'error': 'Le nombre de personnes doit être compris entre 1 et 20.'}, status=400)
     deposit = data.get('deposit') or 0
@@ -2888,6 +2892,10 @@ def reservation_collection(request):
         departure = date.fromisoformat(departure_date)
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Dates de séjour invalides.'}, status=400)
+    try:
+        parsed_expected_arrival_time = time.fromisoformat(expected_arrival_time) if expected_arrival_time else None
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Heure d arrivée invalide.'}, status=400)
     if departure <= arrival:
         return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
     if _room_has_overlap(room, arrival, departure):
@@ -2935,9 +2943,11 @@ def reservation_collection(request):
         guest=guest,
         room=room,
         arrival_date=arrival,
+        expected_arrival_time=parsed_expected_arrival_time,
         departure_date=departure,
         guest_count=guest_count,
         notes=notes,
+        vat_enabled=vat_enabled,
         nightly_rate=room.category.nightly_rate,
         negotiated_rate=negotiated_rate,
         discount=discount,
@@ -3142,12 +3152,14 @@ def reservation_detail(request, reservation_id):
     guest_passport_number = (data.get('guest_passport_number') if data.get('guest_passport_number') is not None else reservation.guest.passport_number).strip()
     guest_fiscal_identifier = (data.get('guest_fiscal_identifier') if data.get('guest_fiscal_identifier') is not None else reservation.guest.fiscal_identifier).strip()
     arrival_date = data.get('arrival_date') or reservation.arrival_date.isoformat()
+    expected_arrival_time = data.get('expected_arrival_time') if data.get('expected_arrival_time') is not None else (reservation.expected_arrival_time.strftime('%H:%M') if reservation.expected_arrival_time else '')
     departure_date = data.get('departure_date') or reservation.departure_date.isoformat()
     try:
         guest_count = int(data.get('guest_count') if data.get('guest_count') is not None else reservation.guest_count)
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Le nombre de personnes est invalide.'}, status=400)
     notes = (data.get('notes') if data.get('notes') is not None else reservation.notes).strip()[:240]
+    vat_enabled = data.get('vat_enabled') if isinstance(data.get('vat_enabled'), bool) else reservation.vat_enabled
     if guest_count < 1 or guest_count > 20:
         return JsonResponse({'error': 'Le nombre de personnes doit être compris entre 1 et 20.'}, status=400)
     room_id = data.get('room_id') or reservation.room.id
@@ -3169,6 +3181,10 @@ def reservation_detail(request, reservation_id):
         departure = date.fromisoformat(departure_date)
     except (TypeError, ValueError):
         return JsonResponse({'error': 'Dates de séjour invalides.'}, status=400)
+    try:
+        parsed_expected_arrival_time = time.fromisoformat(expected_arrival_time) if expected_arrival_time else None
+    except (TypeError, ValueError):
+        return JsonResponse({'error': 'Heure d arrivée invalide.'}, status=400)
     if departure <= arrival:
         return JsonResponse({'error': 'La date de départ doit être après la date d arrivée.'}, status=400)
     try:
@@ -3211,15 +3227,17 @@ def reservation_detail(request, reservation_id):
     reservation.guest.fiscal_identifier = guest_fiscal_identifier
     reservation.guest.save(update_fields=['full_name', 'phone', 'email', 'company', 'sex', 'birth_date', 'birth_place', 'nationality', 'profession', 'origin_address', 'planned_destination', 'identity_type', 'identity_number', 'passport_number', 'fiscal_identifier'])
     reservation.arrival_date = arrival
+    reservation.expected_arrival_time = parsed_expected_arrival_time
     reservation.departure_date = departure
     reservation.guest_count = guest_count
     reservation.notes = notes
+    reservation.vat_enabled = vat_enabled
     reservation.room = room
     reservation.negotiated_rate = negotiated_rate
     reservation.discount = discount
     reservation.deposit = deposit
     reservation.source = source
-    reservation.save(update_fields=['arrival_date', 'departure_date', 'guest_count', 'notes', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
+    reservation.save(update_fields=['arrival_date', 'expected_arrival_time', 'departure_date', 'guest_count', 'notes', 'vat_enabled', 'room', 'negotiated_rate', 'discount', 'deposit', 'source'])
     # L'acompte modifie ici (champ direct sur la reservation) doit aussi apparaitre comme une
     # ecriture folio datee et attribuee, sinon il n'est jamais compte dans le "montant journalier"
     # du receptionniste ni dans l'historique de service (voir _folio_summary : le champ deposit
